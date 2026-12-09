@@ -1,7 +1,7 @@
 # AGENTS.md — E2MC Engineering Rules
 
 ## Mission
-E2MC (Erster Mond Management Console) — Stage 0: deterministic, local media render CLI.
+E2MC (Erster Mond Management Console). Stage 0 (media engine) is frozen; Stage 1 builds the Creative Studio.
 
 ## Permanent rules
 1. Working software > extensive documentation. Docs follow code, not the other way around.
@@ -16,22 +16,25 @@ E2MC (Erster Mond Management Console) — Stage 0: deterministic, local media re
 10. Design future extensibility without implementing future complexity prematurely.
 
 ## Stage gates
-- Stage 0 acceptance list lives in `STAGE_0_BUILD_PROMPT.md`. Do not start Stage 1 until it passes.
-- No Stage 1+ features (web, DB, auth, AI, billing, multi-tenancy) without explicit stage approval.
+- Stage 0 acceptance: `STAGE_0_BUILD_PROMPT.md` (frozen).
+- Stage 1 scope: Creative Studio foundation only (projects, render integration, jobs, UI). Script/Storyboard studio, Production and Exports areas come later.
+- No Stage 2+ features (CRM, billing, multi-tenancy, RBAC, admin, AI orchestration) without explicit approval.
 
-## Code standards
-- Python 3.11+ baseline (3.8 tolerated only for local runs).
-- Tests: pytest. Run with `python -m pytest tests/ -q`.
+## Stack
+- Python 3.11+; FastAPI + SQLAlchemy + SQLite for the API; Next.js + React + TypeScript in `web/`.
+- Keep `e2mc/` as the only rendering implementation; the API wraps it.
+- Tests: pytest. Run `.venv\Scripts\python.exe -m pytest tests api/tests -q`.
 - CLI entry: `python -m e2mc <document.json>`.
-- FFmpeg must be installed and resolvable; never mark a render COMPLETED without FFprobe validation.
+- API: `.venv\Scripts\python.exe -m uvicorn api.app.main:app --port 8000`; Web: `cd web; npm run dev`.
+- FFmpeg must be resolvable; never mark a render COMPLETED without FFprobe validation.
 
 ## Data & secrets
-- No secrets in repo. `.env` never committed. No credentials in source, logs, frontend or docs.
-- Generated media / temp files / user data never committed.
+- No secrets in repo. `.env` never committed. Never expose secrets to the browser.
+- Generated media / temp files / user data never committed (`exports/`, `tmp/`, `data/`).
 
 ## Git
-- Small, logical commits.
-- Never commit: exports/, tmp/, *.mp4, *.wav, *.mp3, *.ass, *.srt, *.json.bak, venvs, .env.
+- Small, logical commits. Do not commit unless the task authorizes it. Never push without permission.
+- Never commit: exports/, tmp/, data/, *.mp4, *.wav, *.mp3, *.ass, *.srt, *.json.bak, venvs, .env, node_modules, .next.
 
 ## Verification
 - Every long-running operation has a defined state machine and checkpointing.
