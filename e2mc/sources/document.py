@@ -1,6 +1,7 @@
 """Storyboard / document input model and validation (Stage 0)."""
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
@@ -11,6 +12,8 @@ SCHEMA_VERSION = 1
 VALID_AUDIO_SOURCES = ("generated",)
 DOCUMENTARY_SIZE = (1920, 1080)
 SHORT_SIZE = (1080, 1920)
+# Scene ids become parts of render file names, so they must be filesystem-safe.
+SCENE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _is_positive_number(value) -> bool:
@@ -172,6 +175,8 @@ def _validate_document(raw) -> Document:
         sid = s.get("id")
         if not isinstance(sid, str) or not sid.strip():
             _fail(f"Scene at index {idx} requires a non-empty 'id'.")
+        if not SCENE_ID_PATTERN.fullmatch(sid):
+            _fail(f"Scene id {sid!r} is invalid: use 1-64 characters of letters, digits, '_' or '-'.")
         if sid in seen_ids:
             _fail(f"Duplicate scene id: {sid!r}.")
         seen_ids.add(sid)

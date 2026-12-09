@@ -119,3 +119,39 @@ def test_load_unsupported_image_type_raises(tmp_path):
     p.write_text(json.dumps(doc), encoding="utf-8")
     with pytest.raises(DocumentError):
         document_model.load_document(str(p))
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "..\\..\\pwned",
+        "../../pwned",
+        "..\\..\\..\\pwned",
+        "scene/01",
+        "scene\\01",
+        "scene 01",
+        "scene:01",
+        "scène",
+        "a" * 65,
+        "scene.mp4",
+    ],
+)
+def test_load_unsafe_scene_id_raises(tmp_path, bad_id):
+    doc = _base_doc()
+    doc["scenes"][0]["id"] = bad_id
+    p = tmp_path / "doc.json"
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(DocumentError):
+        document_model.load_document(str(p))
+
+
+@pytest.mark.parametrize("good_id", ["scene_01", "Scene-2", "a", "a" * 64, "SCENE123"])
+def test_load_safe_scene_ids_accepted(tmp_path, good_id):
+    doc = _base_doc()
+    doc["documentary"]["duration_seconds"] = 12
+    doc["scenes"][0]["id"] = good_id
+    doc["short"]["source_scene_id"] = good_id
+    p = tmp_path / "doc.json"
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    loaded = document_model.load_document(str(p))
+    assert loaded.scenes[0].id == good_id

@@ -1,4 +1,4 @@
-# E2MC — Stage 0 / later stages
+# E2MC
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -9,6 +9,7 @@ venv/
 *.log
 exports/
 tmp/
+data/
 *.mp4
 *.mov
 *.avi
@@ -26,3 +27,8 @@ dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+node_modules/
+.next/
+next-env.d.ts
+*.tsbuildinfo
+.playwright-cli/

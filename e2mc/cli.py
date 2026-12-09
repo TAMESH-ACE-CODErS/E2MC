@@ -8,7 +8,7 @@ from pathlib import Path
 from . import config
 from .errors import E2MCError, RenderError, VerifyError
 from .sources import assets, document as document_model
-from .sources.document import Document
+from .sources.document import SCENE_ID_PATTERN, Document
 from .timeline import storyboard
 from .render import ffmpeg as ffmpeg_module
 from .render import jobs as job_module
@@ -50,11 +50,17 @@ def _render_scene(
     doc_fp: str = "",
     duration_override: float = None,
 ) -> Path:
+    # Defense in depth: the document loader already rejects unsafe ids.
+    if not SCENE_ID_PATTERN.fullmatch(scene.id or ""):
+        raise RenderError(f"Refusing to render scene with unsafe id: {scene.id!r}.")
     clip = work_dir / f"{doc_fp}_{scene.id}.mp4" if doc_fp else work_dir / f"{job_id}_{scene.id}.mp4"
     duration = duration_override if duration_override is not None else scene.duration_seconds
     image_path = _image_path_for(scene, work_dir, job_id, width, height)
     cmd = ffmpeg_module.build_scene_video_command(image_path, clip, duration, width, height, scene.subtitle)
-    proc = ffmpeg_module.run(cmd, timeout=300)
+    try:
+        proc = ffmpeg_module.run(cmd, timeout=300)
+    finally:
+        ffmpeg_module.subtitle_text_path(clip).unlink(missing_ok=True)
     if proc.returncode != 0:
         job.state = "FAILED"
         job.error = (proc.stderr or proc.stdout or "").strip()[-8000:]

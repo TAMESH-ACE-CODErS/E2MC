@@ -33,7 +33,24 @@ def run(cmd: Sequence[str], timeout: Optional[float] = None) -> subprocess.Compl
 
 
 def drawtext_escape(text: str) -> str:
+    """Legacy escape for inline drawtext text. Prefer textfile= for user content."""
     return str(text).replace("\\", "\\\\").replace(":", "\\:")
+
+
+def subtitle_text_path(output_path: Path) -> Path:
+    """Path of the temporary subtitle text file for a scene clip."""
+    return output_path.with_name(output_path.stem + ".subtitle.txt")
+
+
+def write_subtitle_file(output_path: Path, subtitle: str) -> Path:
+    path = subtitle_text_path(output_path)
+    path.write_text(subtitle, encoding="utf-8")
+    return path
+
+
+def _escape_filter_path(path: Path) -> str:
+    """Escape a path for use as an FFmpeg filter option value."""
+    return str(path).replace("\\", "/").replace(":", "\\:")
 
 
 def build_scene_video_command(
@@ -47,9 +64,14 @@ def build_scene_video_command(
     frames = max(2, int(round(duration_seconds * FPS)))
     vf = f"zoompan=z='min(zoom+0.001*on,1.2)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={width}x{height}:d={frames}:fps={FPS}"
     if subtitle:
-        vf += f",drawtext=text='{drawtext_escape(subtitle)}':fontsize=48:fontcolor=white@0.9:box=1:boxcolor=black@0.6:boxborderw=10:x=(w-text_w)/2:y=(h-text_h)/2"
+        subtitle_file = write_subtitle_file(output_path, subtitle)
+        vf += (
+            f",drawtext=textfile='{_escape_filter_path(subtitle_file)}':expansion=none"
+            ":fontsize=48:fontcolor=white@0.9:box=1:boxcolor=black@0.6:boxborderw=10"
+            ":x=(w-text_w)/2:y=(h-text_h)/2"
+        )
     return [
-        get_ffmpeg(),
+        get_ffmpeg() or "ffmpeg",
         "-y",
         "-loop",
         "1",
@@ -82,7 +104,7 @@ def write_concat_file(entries: List[Tuple[Path, float]], list_path: Path) -> Non
 
 def mux_command(list_path: Path, audio_path: Path, output: Path) -> List[str]:
     return [
-        get_ffmpeg(),
+        get_ffmpeg() or "ffmpeg",
         "-y",
         "-f",
         "concat",
@@ -107,7 +129,7 @@ def mux_command(list_path: Path, audio_path: Path, output: Path) -> List[str]:
 
 def mux_direct_command(video_path: Path, audio_path: Path, output: Path) -> List[str]:
     return [
-        get_ffmpeg(),
+        get_ffmpeg() or "ffmpeg",
         "-y",
         "-i",
         str(video_path),

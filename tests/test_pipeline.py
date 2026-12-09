@@ -24,6 +24,7 @@ def test_full_render_and_verify(tmp_path, monkeypatch, sample_doc_path):
     assert final_doc.exists() and final_short.exists()
     ffprobe_module.verify_output(final_doc, doc.documentary.width, doc.documentary.height, doc.documentary.duration_seconds)
     ffprobe_module.verify_output(final_short, doc.short.width, doc.short.height, doc.short.duration_seconds)
+    assert not list(work_dir.glob("*.subtitle.txt")), "subtitle temp files must be cleaned up"
 
 
 @pytest.mark.skipif(shutil.which("ffprobe") is None, reason="FFmpeg/ffprobe not installed")
