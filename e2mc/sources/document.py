@@ -8,9 +8,13 @@ from typing import List, Optional
 from ..errors import DocumentError
 
 SCHEMA_VERSION = 1
-VALID_AUDIO_SOURCES = ("generated", "edge-tts")
+VALID_AUDIO_SOURCES = ("generated",)
 DOCUMENTARY_SIZE = (1920, 1080)
 SHORT_SIZE = (1080, 1920)
+
+
+def _is_positive_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
 
 
 @dataclass(frozen=True)
@@ -126,7 +130,7 @@ def _validate_document(raw) -> Document:
     duration = doc_raw.get("duration_seconds")
     if width != DOCUMENTARY_SIZE[0] or height != DOCUMENTARY_SIZE[1]:
         _fail(f"Stage 0 documentary must be {DOCUMENTARY_SIZE[0]}x{DOCUMENTARY_SIZE[1]}.")
-    if not isinstance(duration, (int, float)) or duration <= 0:
+    if not _is_positive_number(duration):
         _fail("Documentary requires positive 'duration_seconds'.")
 
     short_raw = raw.get("short")
@@ -141,7 +145,7 @@ def _validate_document(raw) -> Document:
     short_source = short_raw.get("source_scene_id")
     if short_width != SHORT_SIZE[0] or short_height != SHORT_SIZE[1]:
         _fail(f"Stage 0 short must be {SHORT_SIZE[0]}x{SHORT_SIZE[1]} vertical.")
-    if not isinstance(short_duration, (int, float)) or short_duration <= 0:
+    if not _is_positive_number(short_duration):
         _fail("Short requires positive 'duration_seconds'.")
     if not isinstance(short_source, str) or not short_source:
         _fail("Short requires a 'source_scene_id'.")
@@ -153,7 +157,7 @@ def _validate_document(raw) -> Document:
     audio_duration = audio_raw.get("duration_seconds")
     if audio_source not in VALID_AUDIO_SOURCES:
         _fail(f"Unsupported audio source: {audio_source!r}.")
-    if not isinstance(audio_duration, (int, float)) or audio_duration <= 0:
+    if not _is_positive_number(audio_duration):
         _fail("Audio requires positive 'duration_seconds'.")
 
     scenes_raw = raw.get("scenes")
@@ -172,7 +176,7 @@ def _validate_document(raw) -> Document:
             _fail(f"Duplicate scene id: {sid!r}.")
         seen_ids.add(sid)
         dur = s.get("duration_seconds")
-        if not isinstance(dur, (int, float)) or dur <= 0:
+        if not _is_positive_number(dur):
             _fail(f"Scene {sid!r} requires positive 'duration_seconds'.")
         image = _validate_image(s.get("image"))
         subtitle = s.get("subtitle")

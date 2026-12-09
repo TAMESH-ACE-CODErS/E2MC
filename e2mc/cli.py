@@ -6,7 +6,7 @@ import sys
 import uuid
 from pathlib import Path
 from . import config
-from .errors import E2MCError, RenderError
+from .errors import E2MCError, RenderError, VerifyError
 from .sources import assets, document as document_model
 from .sources.document import Document
 from .timeline import storyboard
@@ -34,23 +34,50 @@ def _write_wav(path: Path, data: bytes, sample_rate: int = 44100) -> None:
 
 def _image_path_for(scene, work_dir: Path, job_id: str, width: int, height: int) -> Path:
     if scene.image.type == "generated":
-        p = work_dir / f"{job_id}_{scene.id}.png"
+        p = work_dir / f"{job_id}_{scene.id}_{width}x{height}.png"
         assets.generate_image(width, height, scene.image.seed).save(str(p))
         return p
     return Path(scene.image.path)
 
 
-def _render_scene(job_id: str, scene, width: int, height: int, work_dir: Path, job, doc_fp: str = "") -> Path:
+def _render_scene(
+    job_id: str,
+    scene,
+    width: int,
+    height: int,
+    work_dir: Path,
+    job,
+    doc_fp: str = "",
+    duration_override: float = None,
+) -> Path:
     clip = work_dir / f"{doc_fp}_{scene.id}.mp4" if doc_fp else work_dir / f"{job_id}_{scene.id}.mp4"
+    duration = duration_override if duration_override is not None else scene.duration_seconds
     image_path = _image_path_for(scene, work_dir, job_id, width, height)
-    cmd = ffmpeg_module.build_scene_video_command(image_path, clip, scene.duration_seconds, width, height, scene.subtitle)
-    proc = ffmpeg_module.run(cmd)
+    cmd = ffmpeg_module.build_scene_video_command(image_path, clip, duration, width, height, scene.subtitle)
+    proc = ffmpeg_module.run(cmd, timeout=300)
     if proc.returncode != 0:
         job.state = "FAILED"
         job.error = (proc.stderr or proc.stdout or "").strip()[-8000:]
         job.save(config.get_jobs_dir() / f"{job.fingerprint}.json")
         raise RenderError(f"Scene {scene.id} render failed: {(proc.stderr or proc.stdout or '').strip()[:2000]}")
     return clip
+
+
+def _clip_usable(clip: Path, expected_duration: float) -> bool:
+    if not clip.exists() or clip.stat().st_size <= 1024:
+        return False
+    try:
+        info = verify_module.probe(clip)
+    except Exception:  # noqa: BLE001
+        return False
+    video = next((s for s in (info.get("streams") or []) if s.get("codec_type") == "video"), None)
+    if video is None:
+        return False
+    try:
+        duration = float(video.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return abs(duration - float(expected_duration)) <= 0.5
 
 
 def render_document(source_path, document: Document, work_dir: Path, exports_dir: Path) -> dict:
@@ -63,15 +90,19 @@ def render_document(source_path, document: Document, work_dir: Path, exports_dir
 
     if job is not None and job.state == "COMPLETED" and job.fingerprint == doc_fp:
         if final_doc.exists() and final_short.exists():
-            verify_module.verify_output(final_doc, document.documentary.width, document.documentary.height)
-            verify_module.verify_output(final_short, document.short.width, document.short.height)
-            return {"documentary": str(final_doc), "short": str(final_short), "skipped": True, "job_state": "COMPLETED"}
+            try:
+                verify_module.verify_output(final_doc, document.documentary.width, document.documentary.height, document.documentary.duration_seconds)
+                verify_module.verify_output(final_short, document.short.width, document.short.height, document.short.duration_seconds)
+                job.error = None
+                job.save(jobs_dir / f"{doc_fp}.json")
+                return {"documentary": str(final_doc), "short": str(final_short), "skipped": True, "job_state": "COMPLETED"}
+            except VerifyError:
+                pass  # existing exports are invalid -> re-render instead of trusting them
 
     if job is None:
         job = job_module.Job(id=uuid.uuid4().hex, state="QUEUED", document_path=str(source_path), fingerprint=doc_fp)
     job.fingerprint = doc_fp
     job.document_path = str(source_path)
-    job.completed_scenes = []
 
     work_dir.mkdir(parents=True, exist_ok=True)
     job_id = job.id
@@ -84,7 +115,7 @@ def render_document(source_path, document: Document, work_dir: Path, exports_dir
         completed = set(job.completed_scenes) if job else set()
         for scene in ordered:
             clip = work_dir / f"{doc_fp}_{scene.id}.mp4"
-            if scene.id in completed and clip.exists():
+            if scene.id in completed and _clip_usable(clip, scene.duration_seconds):
                 clips.append((clip, scene.duration_seconds))
                 continue
             clip = _render_scene(job_id, scene, document.documentary.width, document.documentary.height, work_dir, job, doc_fp)
@@ -105,26 +136,25 @@ def render_document(source_path, document: Document, work_dir: Path, exports_dir
             except OSError:
                 pass
         tmp_out = exports_dir / f".{final_doc.name}.tmp-{os.getpid()}.mp4"
-        proc = ffmpeg_module.run(ffmpeg_module.mux_command(list_path, doc_audio, tmp_out))
+        proc = ffmpeg_module.run(ffmpeg_module.mux_command(list_path, doc_audio, tmp_out), timeout=600)
         if proc.returncode != 0:
             raise RenderError(f"Documentary mux failed: {(proc.stderr or proc.stdout or '').strip()}")
-        verify_module.verify_output(tmp_out, document.documentary.width, document.documentary.height)
+        verify_module.verify_output(tmp_out, document.documentary.width, document.documentary.height, document.documentary.duration_seconds)
         os.replace(str(tmp_out), str(final_doc))
 
         short_source = storyboard.get_short_source(document)
-        short_clip = _render_scene(job_id, short_source, document.short.width, document.short.height, work_dir, job)
+        short_clip = _render_scene(job_id, short_source, document.short.width, document.short.height, work_dir, job, duration_override=document.short.duration_seconds)
         short_audio = work_dir / f"audio_{document.short.duration_seconds}.wav"
         _write_wav(short_audio, assets.generate_audio(document.short.duration_seconds))
-        short_list = work_dir / f"{job_id}_short.ffconcat"
-        ffmpeg_module.write_concat_file([(short_clip, document.short.duration_seconds)], short_list)
         tmp_out_short = exports_dir / f".{final_short.name}.tmp-{os.getpid()}.mp4"
-        proc = ffmpeg_module.run(ffmpeg_module.mux_command(short_list, short_audio, tmp_out_short))
+        proc = ffmpeg_module.run(ffmpeg_module.mux_direct_command(short_clip, short_audio, tmp_out_short), timeout=600)
         if proc.returncode != 0:
             raise RenderError(f"Short vertical mux failed: {(proc.stderr or proc.stdout or '').strip()}")
-        verify_module.verify_output(tmp_out_short, document.short.width, document.short.height)
+        verify_module.verify_output(tmp_out_short, document.short.width, document.short.height, document.short.duration_seconds)
         os.replace(str(tmp_out_short), str(final_short))
 
         job.state = "COMPLETED"
+        job.error = None
         job.save(jobs_dir / f"{doc_fp}.json")
         return {
             "documentary": str(final_doc),

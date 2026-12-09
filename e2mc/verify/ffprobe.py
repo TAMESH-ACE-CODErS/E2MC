@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from pathlib import Path
 from typing import Optional
 
 from ..errors import VerifyError
@@ -10,9 +11,12 @@ from ..render import ffmpeg as ffmpeg_module
 
 
 def probe(path) -> dict:
+    exe = ffmpeg_module.get_ffprobe()
+    if not exe:
+        raise VerifyError("FFprobe executable not found. Install it: winget install --id ffmpeg --accept-source-agreements --disable-interactivity -e")
     proc = subprocess.run(
         [
-            ffmpeg_module.get_ffprobe(),
+            exe,
             "-v",
             "error",
             "-print_format",
@@ -33,7 +37,10 @@ def probe(path) -> dict:
         raise VerifyError(f"FFprobe returned invalid JSON for {path}: {exc}") from exc
 
 
-def verify_output(path, width: int, height: int) -> None:
+def verify_output(path, width: int, height: int, expected_duration: Optional[float] = None) -> None:
+    p = Path(path)
+    if not p.exists() or p.stat().st_size <= 0:
+        raise VerifyError(f"{path}: output file is missing or empty.")
     info = probe(path)
     streams = info.get("streams") or []
     video = next((s for s in streams if s.get("codec_type") == "video"), None)
@@ -52,6 +59,12 @@ def verify_output(path, width: int, height: int) -> None:
     duration = float(fmt.get("duration") or 0.0)
     if duration <= 0:
         raise VerifyError(f"{path}: non-positive duration {duration}.")
+    if expected_duration is not None and abs(duration - float(expected_duration)) > 0.05:
+        raise VerifyError(f"{path}: duration mismatch, expected {expected_duration}, got {duration}.")
+    video_duration = video.get("duration")
+    if expected_duration is not None and video_duration is not None:
+        if abs(float(video_duration) - float(expected_duration)) > 0.05:
+            raise VerifyError(f"{path}: video stream duration mismatch, expected {expected_duration}, got {video_duration}.")
     proc = subprocess.run(
         [ffmpeg_module.get_ffmpeg(), "-v", "error", "-i", str(path), "-f", "null", "-"],
         capture_output=True,
@@ -63,8 +76,11 @@ def verify_output(path, width: int, height: int) -> None:
 
 
 def decode_check(path) -> None:
+    exe = ffmpeg_module.get_ffmpeg()
+    if not exe:
+        raise VerifyError("FFmpeg executable not found. Install it: winget install --id ffmpeg --accept-source-agreements --disable-interactivity -e")
     proc = subprocess.run(
-        [ffmpeg_module.get_ffmpeg(), "-v", "error", "-i", str(path), "-f", "null", "-"],
+        [exe, "-v", "error", "-i", str(path), "-f", "null", "-"],
         capture_output=True,
         text=True,
         check=False,

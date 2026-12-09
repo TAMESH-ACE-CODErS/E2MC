@@ -3,7 +3,6 @@
 from typing import List
 
 from ..errors import DocumentError
-from ..sources import document as document_model
 from ..sources.document import Document, Scene
 
 

@@ -2,24 +2,21 @@ import subprocess
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
-from ..errors import RenderError, VerifyError
+from ..errors import RenderError
 
-FFMPEG = "ffmpeg"
-FFPROBE = "ffprobe"
 FPS = 30
-FONT_PATH = "C:/Windows/Fonts/arial.ttf"
 
 
-def get_ffmpeg() -> str:
+def get_ffmpeg() -> Optional[str]:
     import shutil
 
-    return shutil.which("ffmpeg") or "ffmpeg"
+    return shutil.which("ffmpeg")
 
 
-def get_ffprobe() -> str:
+def get_ffprobe() -> Optional[str]:
     import shutil
 
-    return shutil.which("ffprobe") or "ffprobe"
+    return shutil.which("ffprobe")
 
 
 def run(cmd: Sequence[str], timeout: Optional[float] = None) -> subprocess.CompletedProcess:
@@ -62,6 +59,8 @@ def build_scene_video_command(
         str(image_path),
         "-frames:v",
         str(frames),
+        "-t",
+        str(duration_seconds),
         "-vf",
         vf,
         "-c:v",
@@ -91,6 +90,27 @@ def mux_command(list_path: Path, audio_path: Path, output: Path) -> List[str]:
         "0",
         "-i",
         str(list_path),
+        "-i",
+        str(audio_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-shortest",
+        str(output),
+    ]
+
+
+def mux_direct_command(video_path: Path, audio_path: Path, output: Path) -> List[str]:
+    return [
+        get_ffmpeg(),
+        "-y",
+        "-i",
+        str(video_path),
         "-i",
         str(audio_path),
         "-map",

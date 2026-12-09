@@ -14,7 +14,7 @@ Stage 0 is the only implementation stage authorized today. It proves the core pr
 
 - Local Python media pipeline CLI (`python -m e2mc <document.json>`).
 - Deterministic sample documentary input: `examples/sample_doc.json`.
-- Generates programmatic visuals (Pillow) and local audio (WAV fallback), renders with FFmpeg.
+- Generates programmatic visuals (Pillow) and deterministic generated audio (WAV), renders with FFmpeg.
 - Produces `exports/documentary_60s.mp4` (1920x1080) and `exports/short_vertical.mp4` (1080x1920).
 - Verifies outputs with FFprobe (codec, dimensions, audio stream, duration, file size, decodability).
 
@@ -38,9 +38,10 @@ These are **planned**, not available.
 
 ### Windows (PowerShell)
 ```powershell
-winget install --id ffmpeg --accept-source-agreements --disable-interactivity -e
 python -m pip install -r requirements.txt
 ```
+
+`requirements.txt` installs the Python dependencies plus the FFmpeg binary via `static-ffmpeg`. A standalone FFmpeg installation is also supported (for example `winget install --id ffmpeg --accept-source-agreements --disable-interactivity -e`), provided `ffmpeg` and `ffprobe` are on `PATH`.
 
 ## Usage
 ```powershell
@@ -59,8 +60,8 @@ E2MC/
 ├── AGENTS.md
 ├── STAGE_0_BUILD_PROMPT.md
 ├── README.md
-├── examples/sample_doc.json
-├── src/e2mc/
+├── e2mc/
+├── examples/
 ├── tests/
 └── exports/
 ```

@@ -6,9 +6,9 @@ Transform `examples/sample_doc.json` into:
 - `exports/short_vertical.mp4` — 1080x1920, H.264 + AAC audio, non-zero duration
 
 ## Setup (Windows, PowerShell)
-1. `winget install --id ffmpeg --accept-source-agreements --disable-interactivity -e`
-2. `python -m pip install -r requirements.txt`
-3. Ensure `ffmpeg` and `ffprobe` are on PATH.
+1. `python -m pip install -r requirements.txt` (installs Python dependencies plus the FFmpeg binary via `static-ffmpeg`).
+2. Alternatively: `winget install --id ffmpeg --accept-source-agreements --disable-interactivity -e`.
+3. Ensure `ffmpeg` and `ffprobe` are available.
 
 ## Commands
 - Render: `python -m e2mc examples/sample_doc.json`

@@ -23,11 +23,3 @@ def get_jobs_dir() -> Path:
     d = WORK_DIR / JOBS_SUBDIR
     d.mkdir(parents=True, exist_ok=True)
     return d
-
-
-def get_ffmpeg_path() -> str:
-    return shutil.which("ffmpeg") or "ffmpeg"
-
-
-def get_ffprobe_path() -> str:
-    return shutil.which("ffprobe") or "ffprobe"
