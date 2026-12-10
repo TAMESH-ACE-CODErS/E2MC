@@ -129,6 +129,24 @@ export interface SceneAssistResponse {
   model: string;
 }
 
+export interface SourceSummary {
+  id: string;
+  filename: string;
+  size_bytes: number;
+  sha256: string;
+  status: string;
+  phase: string;
+  duration_seconds: number | null;
+  width: number | null;
+  height: number | null;
+  transcript_status: string | null;
+  transcript_segments: number | null;
+  scene_count: number | null;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface SceneList {
   scenes: SceneInfo[];
   total_duration_seconds: number;

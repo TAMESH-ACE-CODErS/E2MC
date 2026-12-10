@@ -101,7 +101,11 @@ $env:E2MC_AI_BASE_URL = "https://api.openai.com/v1"   # or a local OpenAI-compat
 $env:E2MC_AI_API_KEY = "<server-side key; never NEXT_PUBLIC_*, never committed>"
 $env:E2MC_AI_MODEL = "<model name>"
 $env:E2MC_AI_TIMEOUT_SECONDS = "30"                  # 5-120, default 30
+$env:E2MC_AI_TRANSCRIPTION_MODEL = "<optional; defaults to E2MC_AI_MODEL>"  # Stage 6.1 speech-to-text
+$env:E2MC_MAX_SOURCE_BYTES = "2147483648"             # default 2 GiB max source video per upload
 ```
+
+Source-video ingestion (Stage 6.1): upload a video you own or are authorized to process from the Production page ("Source videos"). The API streams the upload to disk under an aggregate cap (`E2MC_MAX_SOURCE_BYTES` plus 1 MiB of multipart overhead, enforced during receive), hashes and deduplicates it per project, then a background worker probes metadata, extracts audio, optionally transcribes via the configured provider (`POST {E2MC_AI_BASE_URL}/audio/transcriptions`; analysis still completes with transcript status "unavailable" when no transcriber is configured), detects scene boundaries at source frame rate, and stores a versioned analysis document. Source files are never served through the public `/media` route.
 
 Plain `http://` base URLs are accepted only for loopback hosts; remote providers require `https://` and an API key. When enabled, the Script page shows an AI draft panel: briefs/instructions and (for rewrite) script text are sent to the configured provider **only when you click "Draft with AI"**, and the returned proposal is editable in the normal editor — nothing is saved or approved automatically.
 

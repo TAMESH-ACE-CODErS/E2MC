@@ -14,9 +14,10 @@ from .config import Settings, get_settings
 from .db import Base, build_engine, build_session_factory
 from .media import router as media_router
 from .middleware import OriginGuardMiddleware, RequestSizeLimitMiddleware
-from .routers import assets, jobs, production, projects, scenes, scripts
-from .services import ai_service
+from .routers import assets, jobs, production, projects, scenes, scripts, sources
+from .services import ai_service, transcription
 from .services.job_worker import JobWorker
+from .services.source_worker import SourceWorker
 
 logger = logging.getLogger("e2mc.api")
 
@@ -33,19 +34,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     Base.metadata.create_all(engine)
     session_factory = build_session_factory(engine)
     worker = JobWorker(session_factory, settings.projects_dir)
+    transcriber = transcription.build_transcriber(settings)
+    source_worker = SourceWorker(session_factory, settings.projects_dir, transcriber=transcriber)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         worker.start()
+        source_worker.start()
         try:
             yield
         finally:
             worker.stop()
+            source_worker.stop()
 
     app = FastAPI(title="E2MC API", version="0.2.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.session_factory = session_factory
     app.state.worker = worker
+    app.state.source_worker = source_worker
+    app.state.transcriber = transcriber
     app.state.ai_provider = ai_service.build_provider(settings)
 
     app.add_middleware(
@@ -56,7 +63,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
     app.add_middleware(OriginGuardMiddleware, allowed_origins=settings.cors_origins)
-    app.add_middleware(RequestSizeLimitMiddleware, max_bytes=settings.max_request_bytes)
+    app.add_middleware(
+        RequestSizeLimitMiddleware,
+        max_bytes=settings.max_request_bytes,
+        source_max_bytes=settings.max_source_bytes,
+    )
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError):
@@ -88,6 +99,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(scenes.router)
     app.include_router(assets.router)
     app.include_router(production.router)
+    app.include_router(sources.router)
     app.include_router(media_router)
 
     @app.get("/api/health")

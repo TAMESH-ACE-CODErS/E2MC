@@ -147,6 +147,32 @@ class AiStatusOut(BaseModel):
     enabled: bool
 
 
+class SourceSummaryOut(BaseModel):
+    id: str
+    filename: str
+    size_bytes: int
+    sha256: str
+    status: str
+    phase: str
+    duration_seconds: Optional[float] = None
+    width: Optional[int] = None
+    height: Optional[int] = None
+    transcript_status: Optional[str] = None
+    transcript_segments: Optional[int] = None
+    scene_count: Optional[int] = None
+    error: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+    @field_serializer("created_at", "updated_at")
+    def _serialize_times(self, value: datetime) -> str:
+        return _utc_iso(value)
+
+
+class SourceDetailOut(SourceSummaryOut):
+    analysis: Optional[dict[str, Any]] = None
+
+
 class SceneAssistRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

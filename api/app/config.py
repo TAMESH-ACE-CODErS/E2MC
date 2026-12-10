@@ -13,6 +13,7 @@ BASE_DIR = Path(__file__).resolve().parents[2]  # repo root
 
 DEFAULT_MAX_REQUEST_BYTES = 12 * 1024 * 1024  # 12 MiB: 10 MiB asset + multipart overhead
 MAX_CONFIGURABLE_MAX_REQUEST_BYTES = 64 * 1024 * 1024
+DEFAULT_MAX_SOURCE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB source videos
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -33,6 +34,20 @@ def _env_ai_timeout() -> int:
         return 30
     if value < 5 or value > 120:
         return 30
+    return value
+
+
+def _env_max_source_bytes() -> int:
+    """Read E2MC_MAX_SOURCE_BYTES; fall back to 2 GiB when invalid."""
+    raw = os.environ.get("E2MC_MAX_SOURCE_BYTES")
+    if raw is None:
+        return DEFAULT_MAX_SOURCE_BYTES
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_SOURCE_BYTES
+    if value <= 0:
+        return DEFAULT_MAX_SOURCE_BYTES
     return value
 
 
@@ -68,6 +83,10 @@ class Settings:
         self.ai_api_key: str = os.environ.get("E2MC_AI_API_KEY", "")
         self.ai_model: str = os.environ.get("E2MC_AI_MODEL", "").strip()
         self.ai_timeout_seconds: int = _env_ai_timeout()
+        self.ai_transcription_model: str = os.environ.get(
+            "E2MC_AI_TRANSCRIPTION_MODEL", ""
+        ).strip()
+        self.max_source_bytes: int = _env_max_source_bytes()
 
     @property
     def projects_dir(self) -> Path:

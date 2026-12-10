@@ -31,6 +31,9 @@ class Project(Base):
     jobs = relationship("Job", back_populates="project", cascade="all, delete-orphan")
     script = relationship("Script", back_populates="project", uselist=False, cascade="all, delete-orphan")
     assets = relationship("Asset", back_populates="project", cascade="all, delete-orphan")
+    source_analyses = relationship(
+        "SourceAnalysis", back_populates="project", cascade="all, delete-orphan"
+    )
 
 
 class Script(Base):
@@ -70,6 +73,36 @@ class Asset(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
     project = relationship("Project", back_populates="assets")
+
+
+class SourceAnalysis(Base):
+    """One uploaded source video and its ingestion lifecycle (Stage 6.1).
+
+    The full analysis document lives in ``analysis_json`` (mirroring
+    ``Project.document_json``); media/checkpoint files live on disk under
+    the project's ``sources/<id>/`` directory.
+    """
+
+    __tablename__ = "source_analyses"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    status: Mapped[str] = mapped_column(String(20), default="QUEUED", nullable=False, index=True)
+    phase: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)
+    filename: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    size_bytes: Mapped[int] = mapped_column(default=0, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), default="", nullable=False, index=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cancel_requested: Mapped[bool] = mapped_column(default=False, nullable=False)
+    analysis_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+    project = relationship("Project", back_populates="source_analyses")
 
 
 class Job(Base):

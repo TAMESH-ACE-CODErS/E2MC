@@ -1,6 +1,7 @@
 """Cross-origin and request-size protections for the local API."""
 
 import json
+import re
 
 from starlette.datastructures import Headers
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -9,6 +10,15 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+# Only this exact route streams (Stage 6.1 source uploads); every other
+# path keeps the buffered-body limit below.
+SOURCE_UPLOAD_PATH = re.compile(r"^/api/projects/[^/]+/sources$")
+SOURCE_UPLOAD_OVERHEAD_BYTES = 1024 * 1024  #multipart framing allowance
+
+
+class _UploadTooLarge(Exception):
+    pass
 
 
 class OriginGuardMiddleware(BaseHTTPMiddleware):
@@ -61,13 +71,22 @@ class RequestSizeLimitMiddleware:
     limit), so memory use per request is bounded by the configured limit.
     """
 
-    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
+    def __init__(self, app: ASGIApp, max_bytes: int, source_max_bytes: int | None = None) -> None:
         self.app = app
         self.max_bytes = max_bytes
+        self.source_max_bytes = source_max_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
+            return
+
+        if (
+            self.source_max_bytes is not None
+            and scope.get("method") == "POST"
+            and SOURCE_UPLOAD_PATH.match(scope.get("path", ""))
+        ):
+            await self._stream_upload(scope, receive, send)
             return
 
         raw_length = Headers(scope=scope).get("content-length")
@@ -113,3 +132,52 @@ class RequestSizeLimitMiddleware:
             return await receive()
 
         await self.app(scope, replay_receive, send)
+
+    async def _stream_upload(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Pass a source upload through without buffering it in memory.
+
+        The aggregate cap (file cap + multipart overhead) is enforced on
+        the declared Content-Length when present, and by counting bytes as
+        they stream through ``receive`` when it is absent or understated.
+        The endpoint independently enforces the per-file cap while spooling.
+        """
+        aggregate = self.source_max_bytes + SOURCE_UPLOAD_OVERHEAD_BYTES
+        raw_length = Headers(scope=scope).get("content-length")
+        if raw_length is not None:
+            try:
+                length = int(raw_length)
+            except ValueError:
+                await _reject(send, 400, "Invalid Content-Length header.")
+                return
+            if length > aggregate:
+                await _reject(
+                    send, 413, f"Request body too large (limit {aggregate} bytes)."
+                )
+                return
+
+        total = 0
+        response_started = False
+
+        async def counting_receive() -> Message:
+            nonlocal total
+            message = await receive()
+            if message["type"] == "http.request":
+                total += len(message.get("body", b""))
+                if total > aggregate:
+                    raise _UploadTooLarge
+            return message
+
+        async def tracking_send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, counting_receive, tracking_send)
+        except _UploadTooLarge:
+            if response_started:
+                raise
+            await _reject(
+                send, 413, f"Request body too large (limit {aggregate} bytes)."
+            )

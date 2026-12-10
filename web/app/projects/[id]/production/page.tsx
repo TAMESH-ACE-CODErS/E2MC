@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { JobHistory } from "@/components/JobHistory";
 import { Notice } from "@/components/Notice";
 import { PreflightPanel } from "@/components/PreflightPanel";
+import { SourceVideos } from "@/components/SourceVideos";
 import { ProjectNav } from "@/components/ProjectNav";
 import { Shell } from "@/components/Shell";
 import { StatusChip } from "@/components/StatusChip";
@@ -252,6 +253,8 @@ export default function ProductionPage() {
 
       <div className="production-grid">
         <div className="production-main">
+          <SourceVideos projectId={id} />
+
           <section className="panel">
             <div className="panel-title">
               <h2>Preflight</h2>

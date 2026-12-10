@@ -10,6 +10,7 @@ import type {
   SceneList,
   Script,
   ScriptAssistResponse,
+  SourceSummary,
   StoryboardAssistResponse,
   StoryboardSceneProposal,
 } from "./types";
@@ -171,6 +172,24 @@ export const api = {
     form.append("file", file);
     return send<Asset>(`/api/projects/${projectId}/assets`, { method: "POST", body: form });
   },
+  uploadSource: (projectId: string, file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return send<SourceSummary>(`/api/projects/${projectId}/sources`, {
+      method: "POST",
+      body: form,
+    });
+  },
+  listSources: (projectId: string) =>
+    request<SourceSummary[]>(`/api/projects/${projectId}/sources`),
+  cancelSource: (projectId: string, sourceId: string) =>
+    request<SourceSummary>(`/api/projects/${projectId}/sources/${sourceId}/cancel`, {
+      method: "POST",
+    }),
+  retrySource: (projectId: string, sourceId: string) =>
+    request<SourceSummary>(`/api/projects/${projectId}/sources/${sourceId}/retry`, {
+      method: "POST",
+    }),
   listAssets: (projectId: string) => request<Asset[]>(`/api/projects/${projectId}/assets`),
   deleteAsset: (projectId: string, filename: string) =>
     sendNoContent(`/api/projects/${projectId}/assets/${encodeURIComponent(filename)}`, {

@@ -67,6 +67,11 @@ function baseRoutes(overrides: Array<[string, (init?: RequestInit) => Response]>
       (init?: RequestInit) => Response,
     ],
     ["/api/projects/proj1/jobs", () => jsonResponse([])] as [string, (init?: RequestInit) => Response],
+    ["/api/ai/status", () => jsonResponse({ enabled: false })] as [
+      string,
+      (init?: RequestInit) => Response,
+    ],
+    ["/sources", () => jsonResponse([])] as [string, (init?: RequestInit) => Response],
     ["/api/projects/proj1/scenes", () => jsonResponse(sceneList())] as [
       string,
       (init?: RequestInit) => Response,
@@ -127,6 +132,8 @@ describe("Production page", () => {
       ["/api/projects/proj1/preflight", () => jsonResponse(readyPreflight)],
       ["/api/projects/proj1/jobs", () => jsonResponse([completedJob])],
       ["/api/projects/proj1/scenes", () => jsonResponse(sceneList())],
+      ["/api/ai/status", () => jsonResponse({ enabled: false })],
+      ["/sources", () => jsonResponse([])],
       ["/api/projects/proj1", () => jsonResponse(project)],
     ]);
     const user = userEvent.setup();
@@ -350,5 +357,68 @@ describe("Production page", () => {
       await screen.findByText("Short settings saved. Duration adjusted to 12s to fit the scene."),
     ).toBeInTheDocument();
     expect(screen.getByLabelText("Duration (seconds)")).toHaveValue(12);
+  });
+
+  it("lists sources and expands a completed analysis", async () => {
+    const source = {
+      id: "src1",
+      filename: "trip.mp4",
+      size_bytes: 2048,
+      sha256: "abc",
+      status: "COMPLETED",
+      phase: "completed",
+      duration_seconds: 3,
+      width: 320,
+      height: 240,
+      transcript_status: "ok",
+      transcript_segments: 2,
+      scene_count: 2,
+      error: null,
+      created_at: "2026-12-10T10:00:00Z",
+      updated_at: "2026-12-10T10:01:00Z",
+    };
+    routedFetch(baseRoutes([["/sources", () => jsonResponse([source])]]));
+    const user = userEvent.setup();
+    render(<ProductionPage />);
+    expect(await screen.findByText("trip.mp4")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /trip\.mp4/ }));
+    expect(await screen.findByText("2 segments")).toBeInTheDocument();
+    expect(screen.getByText("320×240")).toBeInTheDocument();
+  });
+
+  it("shows retry for a failed source and empty state otherwise", async () => {
+    routedFetch(
+      baseRoutes([
+        [
+          "/sources",
+          () =>
+            jsonResponse([
+              {
+                id: "src2",
+                filename: "bad.mp4",
+                size_bytes: 10,
+                sha256: "def",
+                status: "FAILED",
+                phase: "probing",
+                duration_seconds: null,
+                width: null,
+                height: null,
+                transcript_status: null,
+                transcript_segments: null,
+                scene_count: null,
+                error: "Could not probe source media.",
+                created_at: "2026-12-10T10:00:00Z",
+                updated_at: "2026-12-10T10:01:00Z",
+              },
+            ]),
+        ],
+      ]),
+    );
+    const user = userEvent.setup();
+    render(<ProductionPage />);
+    await screen.findByText("bad.mp4");
+    await user.click(screen.getByRole("button", { name: /bad\.mp4/ }));
+    expect(await screen.findByText(/Could not probe source media/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry processing" })).toBeInTheDocument();
   });
 });

@@ -1,0 +1,266 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+
+import { StatusChip } from "@/components/StatusChip";
+import { api, ApiError } from "@/lib/api";
+import { formatBytes, formatDate } from "@/lib/format";
+import type { SourceSummary } from "@/lib/types";
+
+const PHASE_LABELS: Record<string, string> = {
+  queued: "Queued",
+  probing: "Probing video…",
+  extracting_audio: "Extracting audio…",
+  transcribing: "Transcribing…",
+  detecting_scenes: "Detecting scenes…",
+  finalizing: "Finalizing…",
+  completed: "Completed",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
+
+const ACTIVE_STATUSES = new Set(["QUEUED", "RUNNING"]);
+
+export function SourceVideos({ projectId }: { projectId: string }) {
+  const [sources, setSources] = useState<SourceSummary[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
+  const [aiEnabled, setAiEnabled] = useState<boolean | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const list = await api.listSources(projectId);
+      setSources(Array.isArray(list) ? list : []);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to load source videos.");
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getAiStatus()
+      .then((status) => {
+        if (!cancelled) setAiEnabled(status.enabled);
+      })
+      .catch(() => {
+        if (!cancelled) setAiEnabled(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const hasActive = (sources ?? []).some((s) => ACTIVE_STATUSES.has(s.status));
+  useEffect(() => {
+    if (!hasActive) return;
+    const timer = setInterval(() => {
+      void load();
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [hasActive, load]);
+
+  async function onUpload(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || uploading) return;
+    setUploading(true);
+    setError(null);
+    try {
+      await api.uploadSource(projectId, file);
+      await load();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to upload the source video.");
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function onCancel(source: SourceSummary) {
+    if (busyId) return;
+    setBusyId(source.id);
+    setError(null);
+    try {
+      await api.cancelSource(projectId, source.id);
+      await load();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to cancel processing.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function onRetry(source: SourceSummary) {
+    if (busyId) return;
+    setBusyId(source.id);
+    setError(null);
+    try {
+      await api.retrySource(projectId, source.id);
+      await load();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to retry processing.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  function toggleExpanded(sourceId: string) {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(sourceId)) {
+        next.delete(sourceId);
+      } else {
+        next.add(sourceId);
+      }
+      return next;
+    });
+  }
+
+  return (
+    <section className="panel" aria-label="Source videos">
+      <div className="panel-title">
+        <h2>Source videos</h2>
+        <label className="btn btn-sm upload-button">
+          {uploading ? "Uploading…" : "Upload video"}
+          <input
+            type="file"
+            accept="video/*,.mkv,.mov,.webm"
+            onChange={onUpload}
+            disabled={uploading}
+            className="visually-hidden"
+            aria-label="Upload source video"
+          />
+        </label>
+      </div>
+
+      {aiEnabled === true && (
+        <p className="notice" style={{ marginBottom: 12 }}>
+          Extracted audio is sent to the configured transcription provider.
+        </p>
+      )}
+
+      {error && (
+        <div className="error-banner" role="alert">
+          <span>{error}</span>
+          <button className="btn btn-sm btn-ghost" onClick={() => void load()}>
+            Retry
+          </button>
+        </div>
+      )}
+
+      {sources === null && !error && <p className="loading">Loading source videos…</p>}
+
+      {sources !== null && sources.length === 0 && (
+        <div className="empty">
+          <div className="empty-title">No source videos yet</div>
+          <p>Upload a video you own or are authorized to process to analyze its transcript and scenes.</p>
+        </div>
+      )}
+
+      {sources !== null &&
+        sources.map((source) => {
+          const expanded = expandedIds.has(source.id);
+          const phaseLabel = PHASE_LABELS[source.phase] ?? source.phase;
+          return (
+            <div className="job-row" key={source.id}>
+              <button
+                type="button"
+                className="job-toggle"
+                aria-expanded={expanded}
+                aria-label={`${source.filename}, ${source.status}${expanded ? ", collapse" : ", expand"}`}
+                onClick={() => toggleExpanded(source.id)}
+              >
+                <StatusChip status={source.status} />
+                <span className="job-render-no" title={source.filename}>
+                  {source.filename}
+                </span>
+                <span className="job-toggle-time">
+                  {ACTIVE_STATUSES.has(source.status)
+                    ? phaseLabel
+                    : source.duration_seconds != null
+                      ? `${source.duration_seconds}s`
+                      : formatBytes(source.size_bytes)}
+                </span>
+                <span className="job-chevron" aria-hidden="true">
+                  {expanded ? "▾" : "▸"}
+                </span>
+              </button>
+
+              {expanded && (
+                <div className="job-details">
+                  <div className="meta-grid">
+                    <div>
+                      <div className="meta-label">Size</div>
+                      <div className="meta-value">{formatBytes(source.size_bytes)}</div>
+                    </div>
+                    <div>
+                      <div className="meta-label">Added</div>
+                      <div className="meta-value">{formatDate(source.created_at)}</div>
+                    </div>
+                    {source.width != null && (
+                      <div>
+                        <div className="meta-label">Video</div>
+                        <div className="meta-value">
+                          {source.width}×{source.height ?? "—"}
+                        </div>
+                      </div>
+                    )}
+                    <div>
+                      <div className="meta-label">Scenes</div>
+                      <div className="meta-value">{source.scene_count ?? "—"}</div>
+                    </div>
+                    <div>
+                      <div className="meta-label">Transcript</div>
+                      <div className="meta-value">
+                        {source.transcript_status === "ok"
+                          ? `${source.transcript_segments ?? 0} segments`
+                          : source.transcript_status === "unavailable"
+                            ? "Unavailable"
+                            : "—"}
+                      </div>
+                    </div>
+                  </div>
+                  {source.status === "FAILED" && source.error && (
+                    <div className="job-error">{source.error}</div>
+                  )}
+                  {source.status === "FAILED" && (
+                    <p className="notice" style={{ marginTop: 8 }}>
+                      Processing stopped during: {phaseLabel}. Your video is safe — retrying resumes from the
+                      last completed step.
+                    </p>
+                  )}
+                  <div className="job-actions">
+                    {ACTIVE_STATUSES.has(source.status) && (
+                      <button
+                        className="btn btn-sm"
+                        onClick={() => void onCancel(source)}
+                        disabled={busyId === source.id}
+                      >
+                        {busyId === source.id ? "Cancelling…" : "Cancel processing"}
+                      </button>
+                    )}
+                    {(source.status === "FAILED" || source.status === "CANCELLED") && (
+                      <button
+                        className="btn btn-sm"
+                        onClick={() => void onRetry(source)}
+                        disabled={busyId === source.id}
+                      >
+                        {busyId === source.id ? "Retrying…" : "Retry processing"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+    </section>
+  );
+}
