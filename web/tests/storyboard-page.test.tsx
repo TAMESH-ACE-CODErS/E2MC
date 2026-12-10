@@ -153,10 +153,18 @@ describe("Storyboard page", () => {
 
   it("uploads a local image and previews it", async () => {
     const asset = {
+      id: "asset1",
       filename: "abc123.png",
+      original_name: "visual.png",
+      format: "PNG",
+      width: 32,
+      height: 32,
       path: "C:\\data\\projects\\proj1\\assets\\abc123.png",
       media_ref: "proj1/assets/abc123.png",
       size_bytes: 100,
+      created_at: "2026-12-09T10:00:00Z",
+      used_by_scene_ids: [],
+      missing: false,
     };
     const fetchMock = routedFetch([
       ["/assets", () => jsonResponse(asset, 201)],
@@ -169,11 +177,49 @@ describe("Storyboard page", () => {
     await user.selectOptions(screen.getByLabelText("Image source"), "local");
     const file = new File([new Uint8Array([1, 2, 3])], "visual.png", { type: "image/png" });
     await user.upload(screen.getByLabelText("Local image"), file);
-    expect(await screen.findByText(/Uploaded abc123\.png/)).toBeInTheDocument();
+    expect(await screen.findByText(/Uploaded visual\.png/)).toBeInTheDocument();
     expect(screen.getByAltText("Assigned scene visual")).toHaveAttribute(
       "src",
       expect.stringContaining("/media/proj1/assets/abc123.png"),
     );
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/assets"))).toBe(true);
+  });
+
+  it("assigns a library asset by id and saves it", async () => {
+    const asset = {
+      id: "asset1",
+      filename: "abc123.png",
+      original_name: "visual.png",
+      format: "PNG",
+      width: 32,
+      height: 32,
+      path: "C:\\data\\projects\\proj1\\assets\\abc123.png",
+      media_ref: "proj1/assets/abc123.png",
+      size_bytes: 100,
+      created_at: "2026-12-09T10:00:00Z",
+      used_by_scene_ids: [],
+      missing: false,
+    };
+    const fetchMock = routedFetch([
+      ["/api/projects/proj1/assets", () => jsonResponse([asset])],
+      ["/scenes", () => jsonResponse(sceneList())],
+      ["/api/projects/proj1", () => jsonResponse(project)],
+    ]);
+    const user = userEvent.setup();
+    render(<StoryboardPage />);
+    await screen.findByRole("button", { name: /Opening/ });
+    await user.selectOptions(screen.getByLabelText("Image source"), "local");
+    await user.click(screen.getByRole("button", { name: "Choose from library" }));
+    await user.click(await screen.findByRole("button", { name: /visual\.png/ }));
+    expect(await screen.findByText(/Selected visual\.png/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Save scene" }));
+
+    const patch = fetchMock.mock.calls.find(
+      ([, init]) => (init as RequestInit | undefined)?.method === "PATCH",
+    );
+    expect(patch).toBeTruthy();
+    const body = String((patch?.[1] as RequestInit).body);
+    expect(body).toContain('"asset_id":"asset1"');
+    expect(body).not.toContain("image_path");
   });
 });

@@ -4,13 +4,14 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 
+import { AssetPicker } from "@/components/AssetPicker";
 import { Notice } from "@/components/Notice";
 import { ProjectNav } from "@/components/ProjectNav";
 import { Shell } from "@/components/Shell";
 import { api, ApiError, assetMediaRef, mediaUrl } from "@/lib/api";
 import { clearDraft, readDraft, useBeforeUnload, writeDraft } from "@/lib/drafts";
 import { formatDate } from "@/lib/format";
-import type { Project, SceneImportPreview, SceneInfo, SceneList } from "@/lib/types";
+import type { Asset, Project, SceneImportPreview, SceneInfo, SceneList } from "@/lib/types";
 
 interface SceneDraft {
   title: string;
@@ -19,6 +20,7 @@ interface SceneDraft {
   imageType: "generated" | "local";
   seed: string;
   imagePath: string;
+  assetId: string;
 }
 
 function sceneToDraft(scene: SceneInfo): SceneDraft {
@@ -29,6 +31,8 @@ function sceneToDraft(scene: SceneInfo): SceneDraft {
     imageType: scene.image?.type === "local" ? "local" : "generated",
     seed: String(scene.image?.seed ?? 1),
     imagePath: scene.image?.path ?? "",
+    // The scene list exposes the resolved path, not the asset id.
+    assetId: "",
   };
 }
 
@@ -48,8 +52,10 @@ export default function StoryboardPage() {
     imageType: "generated",
     seed: "1",
     imagePath: "",
+    assetId: "",
   });
   const [sceneDirty, setSceneDirty] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [importMode, setImportMode] = useState<"append" | "replace">("append");
   const [preview, setPreview] = useState<SceneImportPreview | null>(null);
 
@@ -139,6 +145,7 @@ export default function StoryboardPage() {
         duration_seconds: durationValue,
       };
       if (draft.imageType === "generated") payload.seed = Number(draft.seed) || 1;
+      else if (draft.assetId) payload.asset_id = draft.assetId;
       else payload.image_path = draft.imagePath;
       await api.updateScene(id, selectedId, payload);
       clearDraft(sceneDraftKey(selectedId));
@@ -160,13 +167,19 @@ export default function StoryboardPage() {
     setError(null);
     try {
       const asset = await api.uploadAsset(id, file);
-      updateDraft({ imageType: "local", imagePath: asset.path });
-      setNotice(`Uploaded ${asset.filename}. Save the scene to apply it.`);
+      updateDraft({ imageType: "local", imagePath: asset.path, assetId: asset.id });
+      setNotice(`Uploaded ${asset.original_name}. Save the scene to apply it.`);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to upload image.");
     } finally {
       setBusy(false);
     }
+  }
+
+  function onPickAsset(asset: Asset) {
+    updateDraft({ imageType: "local", imagePath: asset.path, assetId: asset.id });
+    setPickerOpen(false);
+    setNotice(`Selected ${asset.original_name}. Save the scene to apply it.`);
   }
 
   async function onAddScene() {
@@ -416,12 +429,24 @@ export default function StoryboardPage() {
                   ) : (
                     <div className="field">
                       <label htmlFor="scene-image-upload">Local image</label>
-                      {assetMediaRef(id, draft.imagePath) && (
+                      {assetMediaRef(id, draft.imagePath) ? (
                         <div className="asset-preview">
                           {/* eslint-disable-next-line @next/next/no-img-element */}
                           <img src={mediaUrl(assetMediaRef(id, draft.imagePath) as string)} alt="Assigned scene visual" />
                         </div>
+                      ) : (
+                        <div className="asset-preview asset-preview-empty">No image selected</div>
                       )}
+                      <div className="row-actions" style={{ marginBottom: 8 }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => setPickerOpen((open) => !open)}
+                          aria-expanded={pickerOpen}
+                        >
+                          {pickerOpen ? "Hide library" : "Choose from library"}
+                        </button>
+                      </div>
                       <input
                         id="scene-image-upload"
                         className="input"
@@ -434,7 +459,7 @@ export default function StoryboardPage() {
                         <button
                           type="button"
                           className="btn btn-sm btn-ghost btn-danger"
-                          onClick={() => updateDraft({ imagePath: "" })}
+                          onClick={() => updateDraft({ imagePath: "", assetId: "" })}
                         >
                           Remove image (use generated visual)
                         </button>
@@ -442,6 +467,15 @@ export default function StoryboardPage() {
                     </div>
                   )}
                 </div>
+
+                {pickerOpen && draft.imageType === "local" && (
+                  <AssetPicker
+                    projectId={id}
+                    selectedFilename={assetMediaRef(id, draft.imagePath)?.split("/").pop()}
+                    onSelect={onPickAsset}
+                    onClose={() => setPickerOpen(false)}
+                  />
+                )}
 
                 <p className="notice" style={{ marginTop: 12 }}>
                   Starts at {selected.start_seconds}s. The documentary and short durations update automatically.

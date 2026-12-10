@@ -1,0 +1,322 @@
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import ProductionPage from "@/app/projects/[id]/production/page";
+import type { Job, Project, SceneList } from "@/lib/types";
+
+import { completedJob, jsonResponse, project } from "./fixtures";
+
+vi.mock("next/navigation", () => ({
+  useParams: () => ({ id: "proj1" }),
+  usePathname: () => "/projects/proj1/production",
+}));
+
+function sceneList(): SceneList {
+  return {
+    scenes: [
+      {
+        id: "scene_01",
+        title: "Opening",
+        subtitle: "The moon rises.",
+        duration_seconds: 12,
+        image: { type: "generated", width: 1920, height: 1080, seed: 11 },
+        start_seconds: 0,
+      },
+      {
+        id: "scene_02",
+        title: "City",
+        subtitle: "The city wakes.",
+        duration_seconds: 8,
+        image: { type: "generated", width: 1920, height: 1080, seed: 12 },
+        start_seconds: 12,
+      },
+    ],
+    total_duration_seconds: 20,
+    short_source_scene_id: "scene_01",
+  };
+}
+
+const readyPreflight = {
+  ready: true,
+  blocking: [],
+  warnings: [],
+  scenes: [
+    { id: "scene_01", status: "READY", issues: [] },
+    { id: "scene_02", status: "READY", issues: [] },
+  ],
+};
+
+function routedFetch(routes: Array<[string, (init?: RequestInit) => Response]>) {
+  const mock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    for (const [fragment, handler] of routes) {
+      if (url.includes(fragment)) return handler(init);
+    }
+    throw new Error(`Unexpected fetch ${init?.method ?? "GET"} ${url}`);
+  });
+  vi.stubGlobal("fetch", mock);
+  return mock;
+}
+
+function baseRoutes(overrides: Array<[string, (init?: RequestInit) => Response]> = []) {
+  return [
+    ...overrides,
+    ["/api/projects/proj1/preflight", () => jsonResponse(readyPreflight)] as [
+      string,
+      (init?: RequestInit) => Response,
+    ],
+    ["/api/projects/proj1/jobs", () => jsonResponse([])] as [string, (init?: RequestInit) => Response],
+    ["/api/projects/proj1/scenes", () => jsonResponse(sceneList())] as [
+      string,
+      (init?: RequestInit) => Response,
+    ],
+    ["/api/projects/proj1", () => jsonResponse(project)] as [string, (init?: RequestInit) => Response],
+  ];
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("Production page", () => {
+  it("shows preflight, render plan and short output settings", async () => {
+    routedFetch(baseRoutes());
+    render(<ProductionPage />);
+    expect(await screen.findByRole("heading", { name: "Production" })).toBeInTheDocument();
+    expect(await screen.findByText("Ready to render")).toBeInTheDocument();
+    expect(screen.getByLabelText("Source scene")).toHaveValue("scene_01");
+    expect(screen.getByLabelText("Duration (seconds)")).toHaveValue(6);
+    expect(screen.getByText(/1920×1080 · 60s/)).toBeInTheDocument();
+    expect(screen.getByText("No renders yet")).toBeInTheDocument();
+  });
+
+  it("renders completed job history with playable legacy exports", async () => {
+    routedFetch(
+      baseRoutes([
+        ["/api/projects/proj1/jobs", () => jsonResponse([completedJob])],
+        ["/media/", () => jsonResponse({}, 200)],
+      ]),
+    );
+    render(<ProductionPage />);
+    expect(await screen.findByText("Completed")).toBeInTheDocument();
+
+    const downloads = await screen.findAllByRole("button", { name: "Download" });
+    expect(downloads).toHaveLength(2);
+    const opens = screen.getAllByRole("link", { name: "Open" });
+    expect(opens[0]).toHaveAttribute(
+      "href",
+      expect.stringContaining("/media/proj1/exports/documentary_60s.mp4"),
+    );
+    expect(opens[1]).toHaveAttribute(
+      "href",
+      expect.stringContaining("/media/proj1/exports/short_vertical.mp4"),
+    );
+
+    const videos = document.querySelectorAll("video");
+    expect(videos).toHaveLength(2);
+    expect(videos[0].getAttribute("src")).toContain("/media/proj1/exports/documentary_60s.mp4");
+  });
+
+  it("marks exports unavailable when the media file is missing", async () => {
+    routedFetch([
+      ["/api/projects/proj1/preflight", () => jsonResponse(readyPreflight)],
+      ["/api/projects/proj1/jobs", () => jsonResponse([completedJob])],
+      ["/api/projects/proj1/scenes", () => jsonResponse(sceneList())],
+      ["/api/projects/proj1", () => jsonResponse(project)],
+      ["/media/", () => jsonResponse({ detail: "Not Found" }, 404)],
+    ]);
+    render(<ProductionPage />);
+    expect(await screen.findByText("Documentary export unavailable on disk")).toBeInTheDocument();
+    expect(screen.getByText("Short vertical export unavailable on disk")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Download" })).not.toBeInTheDocument();
+  });
+
+  it("downloads an export via blob without leaving the page", async () => {
+    routedFetch(
+      baseRoutes([
+        ["/api/projects/proj1/jobs", () => jsonResponse([completedJob])],
+        ["/media/", () => jsonResponse({}, 200)],
+      ]),
+    );
+    const user = userEvent.setup();
+    render(<ProductionPage />);
+    const downloads = await screen.findAllByRole("button", { name: "Download" });
+
+    const createObjectURL = vi.fn(() => "blob:fake-url");
+    const revokeObjectURL = vi.fn();
+    Object.assign(URL, { createObjectURL, revokeObjectURL });
+    const anchorClick = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => undefined);
+    const blobFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      blob: async () => new Blob(["video-bytes"], { type: "video/mp4" }),
+    }));
+    vi.stubGlobal("fetch", blobFetch);
+
+    await user.click(downloads[0]);
+
+    expect(await screen.findAllByRole("button", { name: "Download" })).toHaveLength(2);
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    expect(anchorClick).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/Download failed/)).not.toBeInTheDocument();
+    anchorClick.mockRestore();
+  });
+
+  it("shows an error when a download fails", async () => {
+    routedFetch(
+      baseRoutes([
+        ["/api/projects/proj1/jobs", () => jsonResponse([completedJob])],
+        ["/media/", () => jsonResponse({}, 200)],
+      ]),
+    );
+    const user = userEvent.setup();
+    render(<ProductionPage />);
+    const downloads = await screen.findAllByRole("button", { name: "Download" });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: false, status: 404, json: async () => ({}) })),
+    );
+
+    await user.click(downloads[0]);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Download failed/);
+  });
+
+  it("disables render when preflight is blocked", async () => {
+    routedFetch(
+      baseRoutes([
+        [
+          "/api/projects/proj1/preflight",
+          () =>
+            jsonResponse({
+              ready: false,
+              blocking: ["Scene scene_01: Image file is missing."],
+              warnings: ["Scene scene_02 has no subtitle."],
+              scenes: [{ id: "scene_01", status: "MISSING_VISUAL", issues: ["Image file is missing."] }],
+            }),
+        ],
+      ]),
+    );
+    render(<ProductionPage />);
+    expect(await screen.findByText("Blocked")).toBeInTheDocument();
+    expect(screen.getByText("Scene scene_01: Image file is missing.")).toBeInTheDocument();
+    expect(screen.getByText("Scene scene_02 has no subtitle.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Render" })).toBeDisabled();
+  });
+
+  it("shows a failed job's sanitized error and retries through the render endpoint", async () => {
+    const failedJob: Job = {
+      ...completedJob,
+      status: "FAILED",
+      error: "RuntimeError: <path> failed: invalid data",
+      output_documentary: null,
+      output_short: null,
+    };
+    const queued: Job = { ...completedJob, status: "QUEUED", output_documentary: null, output_short: null };
+    const fetchMock = routedFetch(
+      baseRoutes([
+        ["/api/projects/proj1/render", () => jsonResponse(queued, 202)],
+        ["/api/projects/proj1/jobs", () => jsonResponse([failedJob])],
+      ]),
+    );
+    const user = userEvent.setup();
+    render(<ProductionPage />);
+    expect(await screen.findByText("RuntimeError: <path> failed: invalid data")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry render" }));
+    expect(await screen.findByText(/Retry submitted/)).toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) =>
+          String(url).includes("/api/projects/proj1/render") &&
+          (init as RequestInit | undefined)?.method === "POST",
+      ),
+    ).toBe(true);
+  });
+
+  it("submits a render and refreshes the job list", async () => {
+    const queued: Job = { ...completedJob, status: "QUEUED", output_documentary: null, output_short: null };
+    const fetchMock = routedFetch(
+      baseRoutes([["/api/projects/proj1/render", () => jsonResponse(queued, 202)]]),
+    );
+    const user = userEvent.setup();
+    render(<ProductionPage />);
+    await screen.findByText("Ready to render");
+    await user.click(screen.getByRole("button", { name: "Render" }));
+    expect(await screen.findByText(/Render submitted/)).toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) =>
+          String(url).includes("/api/projects/proj1/render") &&
+          (init as RequestInit | undefined)?.method === "POST",
+      ),
+    ).toBe(true);
+  });
+
+  it("saves the short source scene and duration", async () => {
+    const updated: Project = {
+      ...project,
+      document: {
+        ...project.document,
+        short: {
+          ...(project.document.short as Record<string, unknown>),
+          source_scene_id: "scene_02",
+          duration_seconds: 5,
+        },
+      },
+    };
+    const fetchMock = routedFetch(
+      baseRoutes([["/api/projects/proj1/short", () => jsonResponse(updated)]]),
+    );
+    const user = userEvent.setup();
+    render(<ProductionPage />);
+    await screen.findByText("Ready to render");
+
+    await user.selectOptions(screen.getByLabelText("Source scene"), "scene_02");
+    const duration = screen.getByLabelText("Duration (seconds)");
+    await user.clear(duration);
+    await user.type(duration, "5");
+    await user.click(screen.getByRole("button", { name: "Save short settings" }));
+
+    expect(await screen.findByText("Short output settings saved.")).toBeInTheDocument();
+    const patch = fetchMock.mock.calls.find(
+      ([url, init]) =>
+        String(url).includes("/api/projects/proj1/short") &&
+        (init as RequestInit | undefined)?.method === "PATCH",
+    );
+    expect(patch).toBeTruthy();
+    const body = String((patch?.[1] as RequestInit).body);
+    expect(body).toContain('"source_scene_id":"scene_02"');
+    expect(body).toContain('"duration_seconds":5');
+  });
+
+  it("explains when the backend clamps a short that is too long", async () => {
+    const updated: Project = {
+      ...project,
+      document: {
+        ...project.document,
+        short: {
+          ...(project.document.short as Record<string, unknown>),
+          source_scene_id: "scene_01",
+          duration_seconds: 12,
+        },
+      },
+    };
+    routedFetch(baseRoutes([["/api/projects/proj1/short", () => jsonResponse(updated)]]));
+    const user = userEvent.setup();
+    render(<ProductionPage />);
+    await screen.findByText("Ready to render");
+
+    const duration = screen.getByLabelText("Duration (seconds)");
+    await user.clear(duration);
+    await user.type(duration, "20");
+    await user.click(screen.getByRole("button", { name: "Save short settings" }));
+
+    expect(
+      await screen.findByText("Short settings saved. Duration adjusted to 12s to fit the scene."),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Duration (seconds)")).toHaveValue(12);
+  });
+});

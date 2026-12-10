@@ -34,10 +34,18 @@ export interface Job {
 }
 
 export interface Asset {
+  id: string;
   filename: string;
+  original_name: string;
+  format: string;
+  width: number;
+  height: number;
   path: string;
   media_ref: string;
   size_bytes: number;
+  created_at: string;
+  used_by_scene_ids: string[];
+  missing: boolean;
 }
 
 export interface PreflightScene {

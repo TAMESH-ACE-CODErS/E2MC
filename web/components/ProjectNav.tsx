@@ -9,6 +9,8 @@ export function ProjectNav({ projectId }: { projectId: string }) {
     { href: `/projects/${projectId}`, label: "Overview", exact: true },
     { href: `/projects/${projectId}/script`, label: "Script" },
     { href: `/projects/${projectId}/storyboard`, label: "Storyboard" },
+    { href: `/projects/${projectId}/assets`, label: "Assets" },
+    { href: `/projects/${projectId}/production`, label: "Production" },
   ];
 
   return (

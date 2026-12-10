@@ -47,6 +47,26 @@ function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
 }
 
+async function sendNoContent(path: string, init?: RequestInit): Promise<void> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, { ...init, cache: "no-store" });
+  } catch {
+    throw new ApiError(0, "Cannot reach the E2MC API. Is the backend running on " + API_BASE + "?");
+  }
+  if (!response.ok) {
+    let detail = `Request failed (${response.status}).`;
+    try {
+      const body = await response.json();
+      if (typeof body.detail === "string") detail = body.detail;
+      else if (body.detail) detail = JSON.stringify(body.detail);
+    } catch {
+      /* keep default detail */
+    }
+    throw new ApiError(response.status, detail);
+  }
+}
+
 export const api = {
   listProjects: (status: ProjectStatus | "ALL" = "ACTIVE") =>
     request<Project[]>(`/api/projects?status=${status}`),
@@ -101,11 +121,28 @@ export const api = {
     form.append("file", file);
     return send<Asset>(`/api/projects/${projectId}/assets`, { method: "POST", body: form });
   },
+  listAssets: (projectId: string) => request<Asset[]>(`/api/projects/${projectId}/assets`),
+  deleteAsset: (projectId: string, filename: string) =>
+    sendNoContent(`/api/projects/${projectId}/assets/${encodeURIComponent(filename)}`, {
+      method: "DELETE",
+    }),
   getPreflight: (projectId: string) => request<Preflight>(`/api/projects/${projectId}/preflight`),
+  updateShortSettings: (
+    projectId: string,
+    payload: { source_scene_id?: string; duration_seconds?: number },
+  ) =>
+    request<Project>(`/api/projects/${projectId}/short`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
 };
 
 export function mediaUrl(ref: string): string {
   return `${API_BASE}/media/${ref}`;
+}
+
+export function assetThumbnailUrl(projectId: string, filename: string): string {
+  return `${API_BASE}/api/projects/${projectId}/assets/${encodeURIComponent(filename)}/thumbnail`;
 }
 
 export function assetMediaRef(projectId: string, path: string): string | null {
