@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, Float, ForeignKey, Index, String, Text, UniqueConstraint
+from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -139,6 +139,8 @@ class HighlightAnalysis(Base):
     status: Mapped[str] = mapped_column(String(20), default="QUEUED", nullable=False, index=True)
     phase: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)
     method: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    ai_refined_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ai_candidate_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     detector_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)

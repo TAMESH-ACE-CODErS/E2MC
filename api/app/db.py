@@ -60,3 +60,28 @@ def ensure_source_dedup_index(engine) -> None:
             "Duplicate source rows exist for the same project and content hash; "
             "resolve the duplicates before starting E2MC (no data was changed)."
         ) from exc
+
+
+def ensure_highlight_columns(engine) -> None:
+    """Add Stage 6.2B provenance columns to pre-existing highlight tables.
+
+    create_all() never alters existing tables, so columns added after a
+    database already exists are applied here idempotently via PRAGMA checks.
+    """
+    if not engine.url.get_dialect().name.startswith("sqlite"):
+        return
+    with engine.begin() as connection:
+        existing = {
+            row[1]
+            for row in connection.execute(text("PRAGMA table_info(highlight_analyses)"))
+        }
+        if not existing:
+            return  # table created fresh from the model instead
+        if "ai_refined_count" not in existing:
+            connection.execute(
+                text("ALTER TABLE highlight_analyses ADD COLUMN ai_refined_count INTEGER")
+            )
+        if "ai_candidate_count" not in existing:
+            connection.execute(
+                text("ALTER TABLE highlight_analyses ADD COLUMN ai_candidate_count INTEGER")
+            )

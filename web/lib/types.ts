@@ -173,6 +173,8 @@ export interface HighlightDetail {
   status: string;
   phase: string;
   method: string | null;
+  ai_refined_count: number | null;
+  ai_candidate_count: number | null;
   detector_version: string | null;
   note: string | null;
   error: string | null;

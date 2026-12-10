@@ -64,6 +64,8 @@ def _detail(session: Session, source: SourceAnalysis) -> HighlightDetailOut:
         status=row.status,
         phase=row.phase,
         method=row.method,
+        ai_refined_count=getattr(row, "ai_refined_count", None),
+        ai_candidate_count=getattr(row, "ai_candidate_count", None),
         detector_version=row.detector_version,
         note=row.note,
         error=row.error,
@@ -98,6 +100,9 @@ def _requeue(session: Session, row: HighlightAnalysis) -> bool:
             phase="queued",
             error=None,
             note=None,
+            method=None,
+            ai_refined_count=None,
+            ai_candidate_count=None,
             cancel_requested=False,
             finished_at=None,
         )
@@ -196,14 +201,30 @@ def cancel_highlights(
 ):
     source = _get_source(session, project_id, source_id)
     row = _get_analysis(session, source.id)
-    if row.status == "QUEUED":
-        row.status = "CANCELLED"
-        row.phase = "cancelled"
-        row.finished_at = datetime.now(timezone.utc)
-    elif row.status == "RUNNING":
-        row.cancel_requested = True
-    else:
-        raise HTTPException(status_code=409, detail="Highlight analysis is not processing.")
+    # CAS transitions (Stage 6.2B): QUEUED -> CANCELLED only wins while the
+    # row is still QUEUED; otherwise flag a RUNNING row for the worker.
+    now = datetime.now(timezone.utc)
+    claimed = session.execute(
+        update(HighlightAnalysis)
+        .where(
+            HighlightAnalysis.id == row.id,
+            HighlightAnalysis.status == "QUEUED",
+        )
+        .values(status="CANCELLED", phase="cancelled", finished_at=now)
+    )
+    if claimed.rowcount != 1:
+        session.rollback()
+        flagged = session.execute(
+            update(HighlightAnalysis)
+            .where(
+                HighlightAnalysis.id == row.id,
+                HighlightAnalysis.status == "RUNNING",
+            )
+            .values(cancel_requested=True)
+        )
+        if flagged.rowcount != 1:
+            session.rollback()
+            raise HTTPException(status_code=409, detail="Highlight analysis is not processing.")
     session.commit()
     session.refresh(row)
     return _detail(session, source)

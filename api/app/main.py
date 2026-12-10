@@ -11,7 +11,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from .config import Settings, get_settings
-from .db import Base, build_engine, build_session_factory, ensure_source_dedup_index
+from .db import (
+    Base,
+    build_engine,
+    build_session_factory,
+    ensure_highlight_columns,
+    ensure_source_dedup_index,
+)
 from .media import router as media_router
 from .middleware import OriginGuardMiddleware, RequestSizeLimitMiddleware
 from .routers import assets, highlights, jobs, production, projects, scenes, scripts, sources
@@ -34,6 +40,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     engine = build_engine(settings)
     Base.metadata.create_all(engine)
     ensure_source_dedup_index(engine)
+    ensure_highlight_columns(engine)
     session_factory = build_session_factory(engine)
     worker = JobWorker(session_factory, settings.projects_dir)
     transcriber = transcription.build_transcriber(settings)

@@ -9,6 +9,7 @@ results visible as completed.
 
 import json
 import logging
+import math
 import queue
 import threading
 import traceback
@@ -93,14 +94,39 @@ class HighlightWorker:
 
     def _fail(self, analysis_id: str, phase: str, exc: Exception) -> None:
         with self._session_factory() as session:
-            row = session.get(HighlightAnalysis, analysis_id)
-            if row is None:
-                return
-            row.status = "FAILED"
-            row.phase = phase
-            row.error = _friendly_error(exc)
-            row.finished_at = _now()
-            session.commit()
+            # CAS: never overwrite a terminal/cancelled state with FAILED.
+            failed = session.execute(
+                update(HighlightAnalysis)
+                .where(
+                    HighlightAnalysis.id == analysis_id,
+                    HighlightAnalysis.status == "RUNNING",
+                    HighlightAnalysis.cancel_requested == False,  # noqa: E712
+                )
+                .values(
+                    status="FAILED",
+                    phase=phase,
+                    error=_friendly_error(exc),
+                    finished_at=_now(),
+                )
+            )
+            if failed.rowcount == 1:
+                session.commit()
+            else:
+                session.rollback()
+                cancelled = session.execute(
+                    update(HighlightAnalysis)
+                    .where(
+                        HighlightAnalysis.id == analysis_id,
+                        HighlightAnalysis.status == "RUNNING",
+                    )
+                    .values(
+                        status="CANCELLED",
+                        phase="cancelled",
+                        finished_at=_now(),
+                    )
+                )
+                if cancelled.rowcount == 1:
+                    session.commit()
         logger.warning(
             "Highlight analysis %s failed in phase %s: %s", analysis_id, phase, exc
         )
@@ -121,6 +147,10 @@ class HighlightWorker:
                     phase="generating",
                     started_at=func.coalesce(HighlightAnalysis.started_at, _now()),
                     error=None,
+                    method=None,
+                    ai_refined_count=None,
+                    ai_candidate_count=None,
+                    note=None,
                 )
             )
             session.commit()
@@ -145,6 +175,7 @@ class HighlightWorker:
                 if (
                     isinstance(duration, bool)
                     or not isinstance(duration, (int, float))
+                    or not math.isfinite(float(duration))
                     or float(duration) <= 0
                 ):
                     raise SourceIngestError("Source analysis data is invalid.")
@@ -180,6 +211,9 @@ class HighlightWorker:
                 self._validate_candidates(candidates, duration)
 
                 # Atomic replace: old candidates + new state commit together.
+                # Completion is CAS-guarded on cancel_requested == False so a
+                # cancellation landing after the last phase check cannot be
+                # silently overwritten by COMPLETED.
                 session.query(HighlightCandidate).filter(
                     HighlightCandidate.highlight_analysis_id == analysis_id
                 ).delete(synchronize_session=False)
@@ -200,21 +234,59 @@ class HighlightWorker:
                             standalone=bool(cand["standalone"]),
                         )
                     )
-                row.status = "COMPLETED"
-                row.phase = "completed"
-                row.method = "ai-assisted" if applied > 0 else "deterministic"
-                row.detector_version = highlight_service.DETECTOR_VERSION
-                row.note = note
-                row.error = None
-                row.finished_at = _now()
-                session.commit()
+                completed = session.execute(
+                    update(HighlightAnalysis)
+                    .where(
+                        HighlightAnalysis.id == analysis_id,
+                        HighlightAnalysis.status == "RUNNING",
+                        HighlightAnalysis.cancel_requested == False,  # noqa: E712
+                    )
+                    .values(
+                        status="COMPLETED",
+                        phase="completed",
+                        method="ai-assisted" if applied > 0 else "deterministic",
+                        detector_version=highlight_service.DETECTOR_VERSION,
+                        note=note,
+                        error=None,
+                        ai_refined_count=applied,
+                        ai_candidate_count=len(candidates),
+                        finished_at=_now(),
+                    )
+                )
+                if completed.rowcount == 1:
+                    session.commit()
+                else:
+                    # Cancellation won the race: discard staged candidates.
+                    session.rollback()
+                    cancelled = session.execute(
+                        update(HighlightAnalysis)
+                        .where(
+                            HighlightAnalysis.id == analysis_id,
+                            HighlightAnalysis.status == "RUNNING",
+                        )
+                        .values(
+                            status="CANCELLED",
+                            phase="cancelled",
+                            finished_at=_now(),
+                        )
+                    )
+                    if cancelled.rowcount == 1:
+                        session.commit()
         except _Cancelled:
             with self._session_factory() as session:
-                row = session.get(HighlightAnalysis, analysis_id)
-                if row is not None:
-                    row.status = "CANCELLED"
-                    row.phase = "cancelled"
-                    row.finished_at = _now()
+                cancelled = session.execute(
+                    update(HighlightAnalysis)
+                    .where(
+                        HighlightAnalysis.id == analysis_id,
+                        HighlightAnalysis.status == "RUNNING",
+                    )
+                    .values(
+                        status="CANCELLED",
+                        phase="cancelled",
+                        finished_at=_now(),
+                    )
+                )
+                if cancelled.rowcount == 1:
                     session.commit()
         except Exception as exc:  # noqa: BLE001 - report on the row, keep worker alive
             logger.error(

@@ -462,3 +462,256 @@ def test_ai_provider_error_falls_back(client, project, long_video):
     assert done["status"] == "COMPLETED"
     assert done["method"] == "deterministic"
     assert done["candidates"]
+
+
+# --- Stage 6.2B remediation tests ------------------------------------------
+
+
+def _gen(raw_segments, duration, scenes=None):
+    segments = highlight_service.sanitize_segments(raw_segments, duration)
+    return highlight_service.generate_candidates(segments, scenes or [], duration)
+
+
+def test_diversity_contained_distinct_moments_survive():
+    """P2-1 (audit fixture): long top window must not erase contained
+    distinct moments; committee repeats still dedupe to at most two."""
+    block = "The committee approved the new budget after a long debate about roads."
+    rep = [{"start": i * 10.0, "end": i * 10.0 + 10, "text": block} for i in range(3)]
+    rep += [
+        {"start": 30, "end": 42, "text": "Gardeners prune tomato vines in early spring to improve airflow and fruit size."},
+        {"start": 42, "end": 54, "text": "Mountain climbers check weather windows carefully before attempting any summit push."},
+    ]
+    candidates = _gen(rep, 54.0)
+    titles = [c["title"] for c in candidates]
+    assert any("Gardeners" in t for t in titles), titles
+    assert any("Mountain climbers" in t for t in titles), titles
+    committee = [t for t in titles if "committee" in t.lower()]
+    assert 1 <= len(committee) <= 2, titles
+
+
+def test_diversity_repeated_statement_far_apart_suppressed():
+    text = "The exact same sentence about engines and pistons appears here today."
+    segs = [
+        {"start": 0, "end": 20, "text": text},
+        {"start": 20, "end": 40, "text": "A different speaker discusses ocean currents and tidal patterns near the coast."},
+        {"start": 40, "end": 60, "text": text},
+    ]
+    candidates = _gen(segs, 60.0)
+    pure = [
+        c for c in candidates
+        if (c["start_seconds"], c["end_seconds"]) in ((0.0, 20.0), (40.0, 60.0))
+    ]
+    assert len(pure) == 1, [(c["start_seconds"], c["end_seconds"]) for c in candidates]
+
+
+def test_standalone_filler_not_positive():
+    """P3-1: filler-only windows must not score standalone=True."""
+    filler = [
+        {"start": i * 8.0, "end": i * 8.0 + 8, "text": "This is a plain statement about the topic at hand today."}
+        for i in range(6)
+    ]
+    candidates = _gen(filler, 48.0)
+    assert candidates
+    top = candidates[0]
+    assert top["components"]["standalone"] < 0.5
+    assert top["standalone"] is False
+
+
+def test_standalone_sentence_initial_capitals_not_proper():
+    """P3-1: sentence-initial capitalization is not proper-noun evidence."""
+    capped = [
+        {"start": 0, "end": 8, "text": "This topic is discussed in a plain way today."},
+        {"start": 8, "end": 16, "text": "Another plain sentence follows right after this one."},
+        {"start": 16, "end": 24, "text": "And a third plain sentence completes the passage."},
+    ]
+    lower = [
+        {"start": s["start"], "end": s["end"], "text": s["text"].lower()} for s in capped
+    ]
+    # Only sentence-initial capitals differ between the variants; they must
+    # contribute nothing to proper-noun evidence.
+    a = _gen(capped, 24.0)
+    b = _gen(lower, 24.0)
+    assert a and b
+    assert a[0]["components"]["standalone"] == b[0]["components"]["standalone"]
+
+
+def test_standalone_genuine_proper_nouns_boost():
+    """P3-1: mid-sentence proper nouns are real standalone evidence."""
+    proper = [
+        {"start": 0, "end": 8, "text": "Maria Silva from Lisbon explained the ferry timetable clearly today."},
+        {"start": 8, "end": 20, "text": "She said the morning boats leave the harbor before sunrise every day."},
+    ]
+    filler = [
+        {"start": 0, "end": 8, "text": "This is a plain statement about the topic at hand today."},
+        {"start": 8, "end": 20, "text": "Another plain statement follows about the same general topic area."},
+    ]
+    a = _gen(proper, 20.0)
+    b = _gen(filler, 20.0)
+    assert a and b
+    assert a[0]["components"]["standalone"] > b[0]["components"]["standalone"]
+    assert a[0]["components"]["standalone"] >= 0.55
+
+
+def test_standalone_context_dependent_fragment_penalized():
+    """P3-1: mid-sentence fragments opening with context-dependent words
+    score lower than the same content at a clean boundary."""
+    fresh = [
+        {"start": 0, "end": 30, "text": "The council voted on Tuesday night after a long debate about the budget and the roads."},
+        {"start": 30, "end": 50, "text": "And then this happened because the bridge inspection failed again yesterday."},
+    ]
+    fragmented = [
+        {"start": 0, "end": 30, "text": "The council voted on Tuesday night after a long debate about the budget and the roads and"},
+        {"start": 30, "end": 50, "text": "And then this happened because the bridge inspection failed again yesterday."},
+    ]
+    a = _gen(fresh, 50.0)
+    b = _gen(fragmented, 50.0)
+    assert a and b
+    # Compare the window starting at the second segment in each variant.
+    top_a = next(c for c in a if c["start_seconds"] == 30.0)
+    top_b = next(c for c in b if c["start_seconds"] == 30.0)
+    assert top_b["components"]["standalone"] < top_a["components"]["standalone"]
+
+
+def test_provenance_partial_ai_counts(client, project, long_video):
+    """P3-2: partial refinement records refined/total counts accurately."""
+    source = _setup_source(client, project["id"], long_video)
+    client.app.state.highlight_worker.provider = None
+    _trigger(client, project["id"], source["id"])
+    baseline = _wait_highlights(client, project["id"], source["id"])
+    total = len(baseline["candidates"])
+    assert total >= 2
+
+    payload = json.dumps(
+        {
+            "candidates": [
+                {"index": 0, "title": "Refined Title", "why": "Only this one refined.", "standalone": True},
+                {"index": 1, "title": "x" * 121, "why": "Too long title must drop.", "standalone": True},
+            ]
+        }
+    )
+    client.app.state.highlight_worker.provider = FakeProvider(response=payload)
+    sf = client.app.state.session_factory
+    from api.app.models import HighlightAnalysis
+
+    with sf() as sen:
+        row = sen.query(HighlightAnalysis).first()
+        row.status = "FAILED"
+        sen.commit()
+    assert client.post(f"/api/projects/{project['id']}/sources/{source['id']}/highlights/retry").status_code == 200
+    done = _wait_highlights(client, project["id"], source["id"])
+    assert done["status"] == "COMPLETED"
+    assert done["method"] == "ai-assisted"
+    assert done["ai_refined_count"] == 1
+    assert done["ai_candidate_count"] == total
+    assert done["candidates"][0]["title"] == "Refined Title"
+
+
+def test_provenance_deterministic_counts(client, project, long_video):
+    """P3-2 control: deterministic runs record zero refined of N."""
+    source = _setup_source(client, project["id"], long_video)
+    client.app.state.highlight_worker.provider = None
+    _trigger(client, project["id"], source["id"])
+    done = _wait_highlights(client, project["id"], source["id"])
+    assert done["method"] == "deterministic"
+    assert done["ai_refined_count"] == 0
+    assert done["ai_candidate_count"] == done["candidate_count"]
+
+
+def test_nonfinite_duration_rejected(client, project, long_video):
+    """P3-3: NaN/Inf/zero/negative durations must FAIL, never COMPLETE."""
+    from api.app.models import SourceAnalysis
+
+    source = _setup_source(client, project["id"], long_video)
+    sf = client.app.state.session_factory
+    for bad in (float("nan"), float("inf"), float("-inf"), 0.0, -3.0):
+        with sf() as sen:
+            row = sen.get(SourceAnalysis, source["id"])
+            doc = json.loads(row.analysis_json)
+            doc["media"]["duration_seconds"] = bad
+            row.analysis_json = json.dumps(doc)
+            sen.commit()
+        resp = _trigger(client, project["id"], source["id"])
+        assert resp.status_code in (200, 201), resp.text
+        done = _wait_highlights(client, project["id"], source["id"])
+        assert done["status"] == "FAILED", (bad, done)
+        assert "invalid" in (done["error"] or "").lower()
+        assert done["candidates"] == []
+
+
+def test_cancel_during_finalizing_honors_cancel(client, project, long_video, monkeypatch):
+    """P3-4: a cancel landing after the final phase check must win via the
+    CAS-guarded completion (never silently overwritten by COMPLETED)."""
+    from api.app.services.highlight_worker import HighlightWorker
+
+    source = _setup_source(client, project["id"], long_video)
+    original = HighlightWorker._validate_candidates
+
+    def slow_validate(candidates, duration):
+        time.sleep(1.0)
+        return original(candidates, duration)
+
+    monkeypatch.setattr(HighlightWorker, "_validate_candidates", staticmethod(slow_validate))
+    _trigger(client, project["id"], source["id"])
+    # Wait until the worker is in finalizing (inside slow validation).
+    deadline = time.time() + 60
+    phase = None
+    while time.time() < deadline:
+        detail = client.get(f"/api/projects/{project['id']}/sources/{source['id']}/highlights").json()
+        phase = detail["phase"]
+        if phase == "finalizing" and detail["status"] == "RUNNING":
+            break
+        time.sleep(0.1)
+    assert phase == "finalizing"
+    resp = client.post(f"/api/projects/{project['id']}/sources/{source['id']}/highlights/cancel")
+    assert resp.status_code == 200
+    done = _wait_highlights(client, project["id"], source["id"])
+    assert done["status"] == "CANCELLED", done
+    assert done["candidates"] == []
+
+
+def test_concurrent_cancel_vs_claim_consistent(client, project, long_video):
+    """P3-4: cancel racing worker claim always ends in a consistent state:
+    COMPLETED only with candidates, CANCELLED only without, never FAILED."""
+    from api.app.models import HighlightAnalysis, HighlightCandidate
+
+    source = _setup_source(client, project["id"], long_video)
+    sf = client.app.state.session_factory
+    worker = client.app.state.highlight_worker
+    app = client.app
+    for trial in range(3):
+        hid = f"race{trial}" + "0" * 24
+        with sf() as sen:
+            sen.query(HighlightCandidate).delete()
+            sen.query(HighlightAnalysis).delete()
+            sen.commit()
+            sen.add(HighlightAnalysis(id=hid, source_analysis_id=source["id"], status="QUEUED", phase="queued"))
+            sen.commit()
+        barrier = threading.Barrier(2)
+        outcomes = {}
+
+        def run_worker():
+            barrier.wait()
+            worker._process(hid)
+            outcomes["worker_done"] = True
+
+        def run_cancel():
+            barrier.wait()
+            from fastapi.testclient import TestClient
+
+            tc = TestClient(app, raise_server_exceptions=False)
+            outcomes["cancel_code"] = tc.post(
+                f"/api/projects/{project['id']}/sources/{source['id']}/highlights/cancel"
+            ).status_code
+
+        t1 = threading.Thread(target=run_worker)
+        t2 = threading.Thread(target=run_cancel)
+        t1.start()
+        t2.start()
+        t1.join(60)
+        t2.join(60)
+        final = client.get(f"/api/projects/{project['id']}/sources/{source['id']}/highlights").json()
+        assert final["status"] in ("COMPLETED", "CANCELLED"), (trial, final)
+        if final["status"] == "COMPLETED":
+            assert final["candidate_count"] > 0
+        else:
+            assert final["candidate_count"] == 0

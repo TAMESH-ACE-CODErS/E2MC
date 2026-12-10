@@ -108,7 +108,13 @@ function HighlightPanel({ projectId, sourceId }: { projectId: string; sourceId: 
         <span className="meta-label">Highlights</span>
         {detail.status === "COMPLETED" && detail.method && (
           <span className="highlight-method">
-            {detail.method === "ai-assisted" ? "AI-assisted" : "Deterministic"}
+            {detail.method === "ai-assisted"
+              ? detail.ai_candidate_count != null &&
+                detail.ai_refined_count != null &&
+                detail.ai_refined_count < detail.ai_candidate_count
+                ? "AI-assisted (partial)"
+                : "AI-assisted"
+              : "Deterministic"}
           </span>
         )}
       </div>

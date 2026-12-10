@@ -193,6 +193,8 @@ class HighlightDetailOut(BaseModel):
     status: str
     phase: str
     method: Optional[str] = None
+    ai_refined_count: Optional[int] = None
+    ai_candidate_count: Optional[int] = None
     detector_version: Optional[str] = None
     note: Optional[str] = None
     error: Optional[str] = None

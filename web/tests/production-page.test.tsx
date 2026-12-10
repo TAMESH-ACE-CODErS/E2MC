@@ -527,6 +527,54 @@ describe("Production page", () => {
     expect(screen.getByText(/Opens with a strong hook/)).toBeInTheDocument();
   });
 
+  it("labels partial AI refinement accurately", async () => {
+    routedFetch(
+      baseRoutes([
+        [
+          "/highlights",
+          () =>
+            jsonResponse({
+              source_id: "src1",
+              status: "COMPLETED",
+              phase: "completed",
+              method: "ai-assisted",
+              ai_refined_count: 1,
+              ai_candidate_count: 3,
+              detector_version: "highlights-v1",
+              note: null,
+              error: null,
+              candidate_count: 1,
+              candidates: [
+                {
+                  id: "h1",
+                  rank: 1,
+                  start_seconds: 4,
+                  end_seconds: 31,
+                  duration_seconds: 27,
+                  score: 0.82,
+                  components: { hook: 0.9 },
+                  title: "Refined Title",
+                  rationale: "Opens with a strong hook.",
+                  evidence: [],
+                  scenes: [0],
+                  standalone: true,
+                },
+              ],
+              created_at: "2026-12-10T10:00:00Z",
+              updated_at: "2026-12-10T10:01:00Z",
+            }),
+        ],
+        ["/sources", () => jsonResponse([completedSource])],
+      ]),
+    );
+    const user = userEvent.setup();
+    render(<ProductionPage />);
+    await screen.findByText("trip.mp4");
+    await user.click(screen.getByRole("button", { name: /trip\.mp4/ }));
+    expect(await screen.findByText("AI-assisted (partial)")).toBeInTheDocument();
+    expect(screen.getByText("Refined Title")).toBeInTheDocument();
+  });
+
   it("shows failed highlight analysis with retry", async () => {
     routedFetch(
       baseRoutes([
