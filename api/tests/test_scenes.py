@@ -191,3 +191,58 @@ def test_preflight_warns_when_short_exceeds_source(client, project):
     assert client.patch(f"/api/projects/{project['id']}", json={"document": document}).status_code == 200
     data = client.get(f"/api/projects/{project['id']}/preflight").json()
     assert any("longer than its source scene" in warning for warning in data["warnings"])
+
+
+def _raw_patch(client, url, payload):
+    return client.patch(
+        url, content=json.dumps(payload), headers={"Content-Type": "application/json"}
+    )
+
+
+def test_non_finite_durations_rejected_with_422(client, project):
+    """Stage 4.5 C3: NaN/Infinity must be a clean 422, never a 500, and must
+    not mutate the persisted storyboard."""
+    before = _project_document(client, project["id"])
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        resp = _raw_patch(
+            client, f"/api/projects/{project['id']}/short", {"duration_seconds": bad}
+        )
+        assert resp.status_code == 422, (bad, resp.status_code, resp.text)
+        assert isinstance(resp.json()["detail"], list)
+        resp = _raw_patch(
+            client,
+            f"/api/projects/{project['id']}/scenes/scene_01",
+            {"duration_seconds": bad},
+        )
+        assert resp.status_code == 422, (bad, resp.status_code, resp.text)
+        resp = client.post(
+            f"/api/projects/{project['id']}/scenes",
+            content=json.dumps({"duration_seconds": bad}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert resp.status_code == 422, (bad, resp.status_code, resp.text)
+    assert _project_document(client, project["id"]) == before
+
+
+def test_duration_boundary_and_coercion_contract(client, project):
+    """Stage 4.5 C3: finite values keep working; zero/negative stay 422;
+    the existing lax coercion for numeric strings/booleans is preserved."""
+    resp = client.patch(f"/api/projects/{project['id']}/short", json={"duration_seconds": 2.5})
+    assert resp.status_code == 200
+    assert resp.json()["document"]["short"]["duration_seconds"] == 2.5
+
+    for bad in (0, -1):
+        assert client.patch(
+            f"/api/projects/{project['id']}/short", json={"duration_seconds": bad}
+        ).status_code == 422
+        assert client.patch(
+            f"/api/projects/{project['id']}/scenes/scene_01", json={"duration_seconds": bad}
+        ).status_code == 422
+
+    # Existing contract (pydantic lax mode): numeric strings and booleans coerce.
+    resp = client.patch(f"/api/projects/{project['id']}/short", json={"duration_seconds": "3"})
+    assert resp.status_code == 200
+    assert resp.json()["document"]["short"]["duration_seconds"] == 3.0
+    resp = client.patch(f"/api/projects/{project['id']}/short", json={"duration_seconds": True})
+    assert resp.status_code == 200
+    assert resp.json()["document"]["short"]["duration_seconds"] == 1.0

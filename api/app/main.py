@@ -1,9 +1,12 @@
 """FastAPI application factory."""
 
 import logging
+import math
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -52,6 +55,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.add_middleware(OriginGuardMiddleware, allowed_origins=settings.cors_origins)
     app.add_middleware(RequestSizeLimitMiddleware, max_bytes=settings.max_request_bytes)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(request: Request, exc: RequestValidationError):
+        # Starlette renders with allow_nan=False, so non-finite floats echoed in
+        # validation errors (e.g. a NaN duration) must be stringified first,
+        # otherwise the 422 response itself raises and surfaces as a 500.
+        def _safe(value):
+            if isinstance(value, float) and not math.isfinite(value):
+                return str(value)
+            if isinstance(value, Exception):
+                return str(value)
+            if isinstance(value, dict):
+                return {key: _safe(item) for key, item in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [_safe(item) for item in value]
+            return value
+
+        errors = _safe(jsonable_encoder(_safe(exc.errors())))
+        return JSONResponse({"detail": errors}, status_code=422)
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception):

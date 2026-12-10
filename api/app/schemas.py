@@ -141,14 +141,14 @@ class SceneListOut(BaseModel):
 class SceneCreate(BaseModel):
     title: Optional[str] = Field(default=None, max_length=200)
     subtitle: Optional[str] = Field(default=None, max_length=5000)
-    duration_seconds: float = Field(default=6.0, gt=0, le=3600)
+    duration_seconds: float = Field(default=6.0, gt=0, le=3600, allow_inf_nan=False)
     seed: Optional[int] = None
 
 
 class SceneUpdate(BaseModel):
     title: Optional[str] = Field(default=None, max_length=200)
     subtitle: Optional[str] = Field(default=None, max_length=5000)
-    duration_seconds: Optional[float] = Field(default=None, gt=0, le=3600)
+    duration_seconds: Optional[float] = Field(default=None, gt=0, le=3600, allow_inf_nan=False)
     seed: Optional[int] = None
     image_path: Optional[str] = Field(default=None, max_length=1000)
     asset_id: Optional[str] = Field(default=None, max_length=64)
@@ -170,4 +170,4 @@ class SceneImportPreview(BaseModel):
 
 class ShortUpdate(BaseModel):
     source_scene_id: Optional[str] = Field(default=None, max_length=64)
-    duration_seconds: Optional[float] = Field(default=None, gt=0, le=3600)
+    duration_seconds: Optional[float] = Field(default=None, gt=0, le=3600, allow_inf_nan=False)
