@@ -10,6 +10,7 @@ import type {
   SceneList,
   Script,
   ScriptAssistResponse,
+  HighlightDetail,
   SourceSummary,
   StoryboardAssistResponse,
   StoryboardSceneProposal,
@@ -190,6 +191,22 @@ export const api = {
     request<SourceSummary>(`/api/projects/${projectId}/sources/${sourceId}/retry`, {
       method: "POST",
     }),
+  getHighlights: (projectId: string, sourceId: string) =>
+    request<HighlightDetail>(`/api/projects/${projectId}/sources/${sourceId}/highlights`),
+  triggerHighlights: (projectId: string, sourceId: string) =>
+    request<HighlightDetail>(`/api/projects/${projectId}/sources/${sourceId}/highlights`, {
+      method: "POST",
+    }),
+  retryHighlights: (projectId: string, sourceId: string) =>
+    request<HighlightDetail>(
+      `/api/projects/${projectId}/sources/${sourceId}/highlights/retry`,
+      { method: "POST" },
+    ),
+  cancelHighlights: (projectId: string, sourceId: string) =>
+    request<HighlightDetail>(
+      `/api/projects/${projectId}/sources/${sourceId}/highlights/cancel`,
+      { method: "POST" },
+    ),
   listAssets: (projectId: string) => request<Asset[]>(`/api/projects/${projectId}/assets`),
   deleteAsset: (projectId: string, filename: string) =>
     sendNoContent(`/api/projects/${projectId}/assets/${encodeURIComponent(filename)}`, {

@@ -403,3 +403,566 @@ def test_middleware_under_cap_chunked_passes_intact():
     status, state = _run_upload_middleware(headers=[], chunks=[b"hello ", b"world"])
     assert status == 200
     assert state["bytes"] == 11
+
+
+# =======================================================================
+# Stage 6.1B remediation tests
+# =======================================================================
+
+import hashlib as _hashlib
+import json as _json
+import subprocess as _subprocess
+import threading as _threading
+
+from api.app.services import transcription as _transcription
+
+
+def _source_dir(settings, project_id, source_id):
+    return settings.projects_dir / project_id / "sources" / source_id
+
+
+def _flaky_assemble_once(worker, monkeypatch):
+    """Make _assemble raise SourceIngestError on its first call only."""
+    original = worker._assemble
+    state = {"calls": 0}
+
+    def flaky(*args, **kwargs):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            raise source_service.SourceIngestError("assemble boom")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "_assemble", flaky)
+    return state
+
+
+def test_model_change_retranscribes(client, project, sample_video, monkeypatch):
+    """P2-1: a Model-A transcript checkpoint must not be reused under Model B."""
+    orig_detect = source_service.detect_scenes
+    state = {"fail": True}
+
+    def flaky_detect(src, dur):
+        if state["fail"]:
+            raise source_service.SourceIngestError("detect boom")
+        return orig_detect(src, dur)
+
+    monkeypatch.setattr(source_service, "detect_scenes", flaky_detect)
+    fake_a = FakeTranscriber()
+    fake_a.model = "model-A"
+    fake_a.segments = [{"start": 0.0, "end": 1.0, "text": "from A"}]
+    client.app.state.source_worker.transcriber = fake_a
+    sid = _upload(client, project["id"], sample_video).json()["id"]
+    failed = _wait_for(client, project["id"], sid)
+    assert failed["status"] == "FAILED" and failed["phase"] == "detecting_scenes"
+
+    state["fail"] = False
+    fake_b = FakeTranscriber()
+    fake_b.model = "model-B"
+    fake_b.segments = [{"start": 0.0, "end": 1.0, "text": "from B"}]
+    client.app.state.source_worker.transcriber = fake_b
+    assert client.post(f"/api/projects/{project['id']}/sources/{sid}/retry").status_code == 200
+    done = _wait_for(client, project["id"], sid)
+    assert done["status"] == "COMPLETED"
+    assert fake_b.calls == 1, "Model B must be invoked after a model change"
+    assert done["analysis"]["transcript"]["model"] == "model-B"
+    assert done["analysis"]["transcript"]["segments"][0]["text"] == "from B"
+
+
+def test_same_model_reuses_transcript_checkpoint(client, project, sample_video, monkeypatch):
+    """P2-1 control: unchanged model/configuration reuses the checkpoint."""
+    orig_detect = source_service.detect_scenes
+    state = {"fail": True}
+
+    def flaky_detect(src, dur):
+        if state["fail"]:
+            raise source_service.SourceIngestError("detect boom")
+        return orig_detect(src, dur)
+
+    monkeypatch.setattr(source_service, "detect_scenes", flaky_detect)
+    fake = FakeTranscriber()
+    client.app.state.source_worker.transcriber = fake
+    sid = _upload(client, project["id"], sample_video).json()["id"]
+    failed = _wait_for(client, project["id"], sid)
+    assert failed["status"] == "FAILED"
+    assert fake.calls == 1
+
+    state["fail"] = False
+    assert client.post(f"/api/projects/{project['id']}/sources/{sid}/retry").status_code == 200
+    done = _wait_for(client, project["id"], sid)
+    assert done["status"] == "COMPLETED"
+    assert fake.calls == 1, "same configuration must reuse the transcript checkpoint"
+
+
+def test_scene_config_change_regenerates_scenes(client, project, sample_video, monkeypatch):
+    """P2-1: threshold change invalidates the scenes checkpoint."""
+    worker = client.app.state.source_worker
+    worker.transcriber = FakeTranscriber()
+    _flaky_assemble_once(worker, monkeypatch)
+
+    detect_calls = {"n": 0}
+    orig_detect = source_service.detect_scenes
+
+    def counting_detect(src, dur):
+        detect_calls["n"] += 1
+        return orig_detect(src, dur)
+
+    monkeypatch.setattr(source_service, "detect_scenes", counting_detect)
+    sid = _upload(client, project["id"], sample_video).json()["id"]
+    failed = _wait_for(client, project["id"], sid)
+    assert failed["status"] == "FAILED" and failed["phase"] == "finalizing"
+    assert detect_calls["n"] == 1
+
+    monkeypatch.setattr(source_service, "SCENE_DIFF_THRESHOLD", 25.0)
+    assert client.post(f"/api/projects/{project['id']}/sources/{sid}/retry").status_code == 200
+    done = _wait_for(client, project["id"], sid)
+    assert done["status"] == "COMPLETED"
+    assert detect_calls["n"] == 2, "threshold change must regenerate scenes"
+
+
+def test_old_format_checkpoint_not_reused(client, project, sample_video, settings):
+    """P2-1: checkpoints without fingerprints are never silently trusted."""
+    from api.app.services.ai_service import AiProviderError
+
+    worker = client.app.state.source_worker
+    worker.transcriber = FakeTranscriber(error=AiProviderError("down"))
+    sid = _upload(client, project["id"], sample_video).json()["id"]
+    failed = _wait_for(client, project["id"], sid)
+    assert failed["status"] == "FAILED" and failed["phase"] == "transcribing"
+
+    sdir = _source_dir(settings, project["id"], sid)
+    (sdir / "work" / "transcript.json").write_text(
+        _json.dumps(
+            {
+                "sha256": failed["sha256"],
+                "status": "ok",
+                "engine": "fake",
+                "model": "old-model",
+                "segments": [{"start": 0.0, "end": 1.0, "text": "stale"}],
+            }
+        )
+    )
+    ok_fake = FakeTranscriber()
+    worker.transcriber = ok_fake
+    assert client.post(f"/api/projects/{project['id']}/sources/{sid}/retry").status_code == 200
+    done = _wait_for(client, project["id"], sid)
+    assert done["status"] == "COMPLETED"
+    assert ok_fake.calls == 1, "old-format checkpoint must be ignored"
+    assert done["analysis"]["transcript"]["segments"][0]["text"] == "Hello spoken."
+
+
+def test_empty_media_checkpoint_rejected_and_recomputed(client, project, sample_video, settings):
+    """P3 (audit B): semantically-empty probe checkpoint must not complete."""
+    from api.app.services.ai_service import AiProviderError
+
+    worker = client.app.state.source_worker
+    worker.transcriber = FakeTranscriber(error=AiProviderError("down"))
+    sid = _upload(client, project["id"], sample_video).json()["id"]
+    failed = _wait_for(client, project["id"], sid)
+    assert failed["status"] == "FAILED"
+
+    sdir = _source_dir(settings, project["id"], sid)
+    (sdir / "work" / "probe.json").write_text(
+        _json.dumps({"sha256": failed["sha256"], "media": {}})
+    )
+    worker.transcriber = FakeTranscriber()
+    assert client.post(f"/api/projects/{project['id']}/sources/{sid}/retry").status_code == 200
+    done = _wait_for(client, project["id"], sid)
+    assert done["status"] == "COMPLETED"
+    media = done["analysis"]["media"]
+    assert media["width"] == 320 and media["duration_seconds"] > 0
+    for scene in done["analysis"]["scenes"]:
+        assert scene["duration_seconds"] > 0
+        assert scene["end"] > scene["start"]
+
+
+def test_semantically_invalid_scenes_checkpoint_recomputed(client, project, sample_video, settings, monkeypatch):
+    """P3: a fingerprinted scenes checkpoint with out-of-range scenes is
+    rejected by semantic validation and regenerated."""
+    worker = client.app.state.source_worker
+    worker.transcriber = FakeTranscriber()
+    _flaky_assemble_once(worker, monkeypatch)
+    sid = _upload(client, project["id"], sample_video).json()["id"]
+    failed = _wait_for(client, project["id"], sid)
+    assert failed["status"] == "FAILED" and failed["phase"] == "finalizing"
+
+    sdir = _source_dir(settings, project["id"], sid)
+    scenes_path = sdir / "work" / "scenes.json"
+    payload = _json.loads(scenes_path.read_text())
+    payload["scenes"][0]["end"] = 9999.0  # fingerprint intact, semantics broken
+    scenes_path.write_text(_json.dumps(payload))
+
+    detect_calls = {"n": 0}
+    orig_detect = source_service.detect_scenes
+
+    def counting_detect(src, dur):
+        detect_calls["n"] += 1
+        return orig_detect(src, dur)
+
+    monkeypatch.setattr(source_service, "detect_scenes", counting_detect)
+    assert client.post(f"/api/projects/{project['id']}/sources/{sid}/retry").status_code == 200
+    done = _wait_for(client, project["id"], sid)
+    assert done["status"] == "COMPLETED"
+    assert detect_calls["n"] == 1, "invalid scenes checkpoint must be regenerated"
+    duration = done["analysis"]["media"]["duration_seconds"]
+    for scene in done["analysis"]["scenes"]:
+        assert scene["end"] <= duration + 0.001
+
+
+def test_friendly_error_has_no_exception_class_name(client, project, sample_video):
+    """P3: stored user-facing errors carry no raw exception class names."""
+    from api.app.services.ai_service import AiProviderError
+
+    client.app.state.source_worker.transcriber = FakeTranscriber(
+        error=AiProviderError("provider down")
+    )
+    sid = _upload(client, project["id"], sample_video).json()["id"]
+    failed = _wait_for(client, project["id"], sid)
+    assert failed["status"] == "FAILED"
+    assert failed["error"] == "provider down"
+    assert "AiProviderError" not in failed["error"]
+
+
+def test_ffprobe_version_field_labelled_correctly():
+    """P3: tools.ffprobe must not report the ffmpeg banner verbatim."""
+    versions = source_service.tool_versions()
+    if versions.get("ffprobe") is not None:
+        assert versions["ffprobe"].startswith("ffprobe version")
+        assert not versions["ffprobe"].startswith("ffmpeg version")
+
+
+def test_transcription_segments_semantics():
+    """P3: text-only responses are malformed; genuinely empty is ok."""
+    from api.app.services.ai_service import AiBadResponse
+
+    with pytest.raises(AiBadResponse):
+        _transcription.validate_segments({"text": "hello world"})
+    assert _transcription.validate_segments({}) == []
+    assert _transcription.validate_segments({"text": ""}) == []
+    assert _transcription.validate_segments({"segments": []}) == []
+    assert _transcription.validate_segments({"text": "x", "segments": []}) == []
+
+
+def test_multipart_multiple_file_parts_rejected(client, project, settings):
+    """P3: exactly one file part is accepted; two parts are rejected."""
+    boundary = "----audit-multi"
+    body = b""
+    for fname, data in (("a.mp4", b"x" * 100), ("b.mp4", b"y" * 100)):
+        body += f"--{boundary}\r\n".encode()
+        body += f'Content-Disposition: form-data; name="file"; filename="{fname}"\r\n\r\n'.encode()
+        body += data + b"\r\n"
+    body += f"--{boundary}--\r\n".encode()
+    resp = client.post(
+        f"/api/projects/{project['id']}/sources",
+        content=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    assert resp.status_code in (400, 422)
+    assert client.get(f"/api/projects/{project['id']}/sources").json() == []
+    sroot = settings.projects_dir / project["id"] / "sources"
+    files = [p for p in sroot.rglob("*") if p.is_file()] if sroot.exists() else []
+    assert files == []
+
+
+def test_multipart_unexpected_field_rejected(client, project):
+    resp = client.post(
+        f"/api/projects/{project['id']}/sources",
+        data={"note": "hi"},
+        files={"file": ("a.mp4", b"x" * 100, "video/mp4")},
+    )
+    assert resp.status_code == 422
+    assert client.get(f"/api/projects/{project['id']}/sources").json() == []
+
+
+def test_multipart_wrong_field_name_rejected(client, project):
+    resp = client.post(
+        f"/api/projects/{project['id']}/sources",
+        files={"video": ("a.mp4", b"x" * 100, "video/mp4")},
+    )
+    assert resp.status_code == 422
+    assert client.get(f"/api/projects/{project['id']}/sources").json() == []
+
+
+def test_concurrent_identical_uploads_single_row(settings):
+    """P3: barrier-synchronized identical uploads create exactly one row
+    and one source workspace (unique index + IntegrityError handling)."""
+    from fastapi.testclient import TestClient
+
+    from api.app.main import create_app
+
+    app = create_app(settings)
+    payload = b"z" * 3000
+    results = []
+    barrier = _threading.Barrier(6)
+
+    def upload_same():
+        barrier.wait()
+        with TestClient(app) as c:
+            pid = _pid_holder[0]
+            r = c.post(
+                f"/api/projects/{pid}/sources",
+                files={"file": ("dup.mp4", payload, "video/mp4")},
+            )
+            results.append((r.status_code, r.json().get("id")))
+
+    with TestClient(app) as c:
+        pid = c.post("/api/projects", json={"name": "Race"}).json()["id"]
+    _pid_holder = [pid]
+    threads = [_threading.Thread(target=upload_same) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+
+    statuses = sorted(s for s, _ in results)
+    assert statuses == [200, 200, 200, 200, 200, 201], results
+    assert len({sid for _, sid in results}) == 1
+    sroot = settings.projects_dir / pid / "sources"
+    dirs = [d for d in sroot.iterdir() if d.is_dir()] if sroot.exists() else []
+    assert len(dirs) == 1
+    assert not list(sroot.glob(".staging-*"))
+
+
+def test_concurrent_retry_exactly_one_wins(client, project, sample_video):
+    """P3: concurrent retries on a FAILED source — exactly one 200, rest 409."""
+    from api.app.services.ai_service import AiProviderError
+    from fastapi.testclient import TestClient
+
+    worker = client.app.state.source_worker
+    worker.transcriber = FakeTranscriber(error=AiProviderError("down"))
+    sid = _upload(client, project["id"], sample_video).json()["id"]
+    failed = _wait_for(client, project["id"], sid)
+    assert failed["status"] == "FAILED"
+
+    class SlowOk(FakeTranscriber):
+        def transcribe(self, audio_path):
+            time.sleep(3)
+            return super().transcribe(audio_path)
+
+    worker.transcriber = SlowOk()
+    app = client.app
+    codes = []
+    barrier = _threading.Barrier(4)
+
+    def retry():
+        barrier.wait()
+        with TestClient(app, raise_server_exceptions=False) as c:
+            codes.append(c.post(f"/api/projects/{project['id']}/sources/{sid}/retry").status_code)
+
+    threads = [_threading.Thread(target=retry) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert sorted(codes) == [200, 409, 409, 409], codes
+    done = _wait_for(client, project["id"], sid)
+    assert done["status"] == "COMPLETED"
+
+
+# --- Stage 6.1B scene-detector fixtures (service level) ------------------
+
+
+def _ffmpeg_bin():
+    from e2mc.render.ffmpeg import get_ffmpeg
+
+    return get_ffmpeg()
+
+
+def _png_frame(folder: Path, name: str, color: str, size: str) -> Path:
+    target = folder / name
+    if not target.exists():
+        result = _subprocess.run(
+            [_ffmpeg_bin(), "-y", "-f", "lavfi", "-i", f"color=c={color}:s={size}:d=0.04:r=25",
+             "-frames:v", "1", str(target)],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert result.returncode == 0, result.stderr[-500:]
+    return target
+
+
+def _concat_video(folder: Path, name: str, segments, fps) -> Path:
+    """segments: list of (png_path, duration_seconds)."""
+    lst = folder / f"{name}.txt"
+    lines = []
+    for png, dur in segments:
+        lines.append(f"file '{png}'")
+        lines.append(f"duration {dur}")
+    lines.append(f"file '{segments[-1][0]}'")
+    lst.write_text("\n".join(lines))
+    out = folder / name
+    if not out.exists():
+        result = _subprocess.run(
+            [_ffmpeg_bin(), "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
+             "-vsync", "cfr", "-r", str(fps), "-c:v", "libx264", "-pix_fmt", "yuv420p",
+             "-preset", "ultrafast", str(out)],
+            capture_output=True, text=True, timeout=900,
+        )
+        assert result.returncode == 0, result.stderr[-600:]
+    return out
+
+
+@pytest.fixture(scope="module")
+def scene_fixtures(tmp_path_factory):
+    from e2mc.render.ffmpeg import get_ffmpeg
+
+    folder = tmp_path_factory.mktemp("scene-fixtures")
+    ff = get_ffmpeg()
+
+    def gen(name, args):
+        out = folder / name
+        if not out.exists():
+            result = _subprocess.run(
+                [ff, "-y"] + args + [str(out)], capture_output=True, text=True, timeout=300
+            )
+            assert result.returncode == 0, (name, result.stderr[-600:])
+        return out
+
+    red = _png_frame(folder, "red.png", "red", "320x240")
+    blue = _png_frame(folder, "blue.png", "blue", "320x240")
+    green = _png_frame(folder, "green.png", "green", "320x240")
+    yellow = _png_frame(folder, "yellow.png", "yellow", "320x240")
+    white = _png_frame(folder, "white.png", "white", "320x240")
+
+    multi = _concat_video(
+        folder, "multi.mp4",
+        [(red, 0.7), (blue, 1.2), (green, 0.45), (yellow, 0.65)], 30,
+    )
+    flicker = _concat_video(
+        folder, "flicker.mp4",
+        [(red if i % 2 == 0 else blue, 0.1) for i in range(30)], 10,
+    )
+    flicker_slow = _concat_video(
+        folder, "flicker_slow.mp4",
+        [(red if i % 2 == 0 else blue, 0.5) for i in range(40)], 2,
+    )
+    cuts05 = _concat_video(
+        folder, "cuts05.mp4",
+        [(red if i % 2 == 0 else blue, 0.5) for i in range(12)], 10,
+    )
+    flash_segments = []
+    for _ in range(5):
+        flash_segments.extend([(blue, 0.1)] * 19)
+        flash_segments.append((white, 0.1))
+    flash = _concat_video(folder, "flash.mp4", flash_segments, 10)
+    static = gen(
+        "static.mp4",
+        ["-f", "lavfi", "-i", "color=c=slategray:s=320x240:r=10:d=6",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast"],
+    )
+    noise = gen(
+        "noise.mp4",
+        ["-f", "lavfi", "-i", "color=c=slategray:s=320x240:r=10:d=6",
+         "-vf", "noise=alls=20:allf=t", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+         "-preset", "ultrafast"],
+    )
+    pan = gen(
+        "pan.mp4",
+        ["-f", "lavfi", "-i", "testsrc=size=320x240:rate=10:d=6",
+         "-vf", "scroll=h=0.005", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+         "-preset", "ultrafast"],
+    )
+    box = gen(
+        "box.mp4",
+        ["-f", "lavfi", "-i", "color=c=slategray:s=320x240:r=10:d=6",
+         "-vf", r"drawbox=x='mod(t*40,300)':y=100:w=20:h=20:color=white:t=fill",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast"],
+    )
+    fade = gen(
+        "fade.mp4",
+        ["-f", "lavfi", "-i", "color=c=orange:s=320x240:r=10:d=6",
+         "-vf", "fade=t=in:st=0:d=2,fade=t=out:st=4:d=2",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast"],
+    )
+    vfr = gen(
+        "vfr.mp4",
+        ["-f", "lavfi", "-i", "color=c=red:s=320x240:r=10:d=1.5",
+         "-f", "lavfi", "-i", "color=c=blue:s=320x240:r=30:d=1.5",
+         "-filter_complex", "[0][1]concat=n=2:v=1:a=0[v]", "-map", "[v]",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-vsync", "vfr"],
+    )
+    black_small = _png_frame(folder, "black_s.png", "black", "160x120")
+    white_small = _png_frame(folder, "white_s.png", "white", "160x120")
+    longcuts = _concat_video(
+        folder, "longcuts.mp4",
+        [(black_small if i % 2 == 0 else white_small, 1.0) for i in range(600)], 2,
+    )
+    return {
+        "multi": multi, "flicker": flicker, "flicker_slow": flicker_slow,
+        "cuts05": cuts05, "flash": flash, "static": static, "noise": noise,
+        "pan": pan, "box": box, "fade": fade, "vfr": vfr, "longcuts": longcuts,
+    }
+
+
+def _starts(path):
+    from api.app.services.source_service import detect_scenes, probe_media
+
+    media = probe_media(path)
+    scenes, truncated = detect_scenes(path, media["duration_seconds"])
+    return [s["start"] for s in scenes], truncated, media
+
+
+def test_detector_static_no_false_positives(scene_fixtures):
+    starts, truncated, _ = _starts(scene_fixtures["static"])
+    assert starts == [0.0] and truncated is False
+
+
+def test_detector_noise_no_false_positives(scene_fixtures):
+    starts, _, _ = _starts(scene_fixtures["noise"])
+    assert starts == [0.0]
+
+
+def test_detector_pan_and_motion_no_false_positives(scene_fixtures):
+    for key in ("pan", "box", "fade"):
+        starts, _, _ = _starts(scene_fixtures[key])
+        assert starts == [0.0], f"{key} produced false boundaries: {starts}"
+
+
+def test_detector_fractional_cuts_and_merge(scene_fixtures):
+    starts, truncated, _ = _starts(scene_fixtures["multi"])
+    assert len(starts) == 3, starts  # 2.35 cut merged (<1s after 1.9)
+    assert abs(starts[1] - 0.7) <= 0.15
+    assert abs(starts[2] - 1.9) <= 0.15
+    assert truncated is False
+
+
+def test_detector_single_frame_flicker_detected(scene_fixtures):
+    """P2-2 core: 1-frame alternating shots must not collapse to one scene."""
+    starts, _, _ = _starts(scene_fixtures["flicker"])
+    assert len(starts) >= 3, starts
+    assert starts[1] <= 0.25
+
+
+def test_detector_single_frame_shots_slow_fps(scene_fixtures):
+    starts, _, _ = _starts(scene_fixtures["flicker_slow"])
+    assert len(starts) >= 8, starts
+
+
+def test_detector_rapid_cuts_half_second(scene_fixtures):
+    starts, _, _ = _starts(scene_fixtures["cuts05"])
+    assert abs(starts[1] - 0.5) <= 0.2
+    assert len(starts) >= 5
+
+
+def test_detector_vfr_cut_timestamp(scene_fixtures):
+    starts, _, _ = _starts(scene_fixtures["vfr"])
+    assert len(starts) == 2
+    assert abs(starts[1] - 1.5) <= 0.25
+
+
+def test_detector_flashes_bounded(scene_fixtures):
+    """Periodic 1-frame flashes: at most ~one boundary per flash, not hundreds."""
+    starts, truncated, _ = _starts(scene_fixtures["flash"])
+    assert 1 <= len(starts) - 1 <= 6, starts
+    assert truncated is False
+
+
+def test_detector_truncation_at_cap(scene_fixtures):
+    starts, truncated, media = _starts(scene_fixtures["longcuts"])
+    assert media["duration_seconds"] >= 590
+    assert truncated is True
+    assert len(starts) == source_service.MAX_SCENES + 1
+
+
+def test_detector_deterministic(scene_fixtures):
+    first, _, _ = _starts(scene_fixtures["multi"])
+    second, _, _ = _starts(scene_fixtures["multi"])
+    assert first == second

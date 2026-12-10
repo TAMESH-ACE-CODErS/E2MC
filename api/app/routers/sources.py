@@ -13,8 +13,12 @@ import shutil
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException
 
 from ..deps import get_session
 from ..models import Project, SourceAnalysis
@@ -72,6 +76,14 @@ def sources_dir(projects_dir: Path, project_id: str) -> Path:
     return projects_dir / project_id / "sources"
 
 
+def _find_by_hash(session: Session, project_id: str, sha256: str):
+    return (
+        session.query(SourceAnalysis)
+        .filter(SourceAnalysis.project_id == project_id, SourceAnalysis.sha256 == sha256)
+        .first()
+    )
+
+
 @router.post(
     "/projects/{project_id}/sources", response_model=SourceSummaryOut, status_code=201
 )
@@ -79,79 +91,102 @@ async def upload_source(
     project_id: str,
     request: Request,
     response: Response,
-    file: UploadFile = File(...),
     session: Session = Depends(get_session),
 ):
     project = _get_project(session, project_id)
     settings = request.app.state.settings
     max_bytes = settings.max_source_bytes
 
-    safe_name = Path(file.filename or "").name.strip()[:255] or "source"
-    staging_dir = sources_dir(settings.projects_dir, project.id) / f".staging-{uuid.uuid4().hex}"
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    staging_path = staging_dir / safe_name
-
-    digest = hashlib.sha256()
-    total = 0
+    # Strict multipart contract (Stage 6.1B): exactly one file part named
+    # "file" and no other fields. The aggregate body cap remains enforced
+    # by middleware during receive; Starlette spools parts to disk bounded
+    # by that cap, and the per-file cap is re-enforced while copying below.
     try:
-        with staging_path.open("wb") as out:
-            while True:
-                chunk = await file.read(_CHUNK)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"Source file too large (limit {max_bytes} bytes).",
-                    )
-                digest.update(chunk)
-                out.write(chunk)
-    except BaseException:
+        form = await request.form(max_files=1, max_fields=32)
+    except MultiPartException:
+        raise HTTPException(status_code=400, detail="Invalid multipart upload.")
+
+    try:
+        unexpected = [key for key in form.keys() if key != "file"]
+        files = [value for value in form.getlist("file") if isinstance(value, UploadFile)]
+        if unexpected:
+            raise HTTPException(status_code=422, detail="Unexpected form fields are not allowed.")
+        if len(files) != 1:
+            raise HTTPException(status_code=422, detail="Exactly one video file is required.")
+        file = files[0]
+
+        safe_name = Path(file.filename or "").name.strip()[:255] or "source"
+        staging_dir = sources_dir(settings.projects_dir, project.id) / f".staging-{uuid.uuid4().hex}"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        staging_path = staging_dir / safe_name
+
+        digest = hashlib.sha256()
+        total = 0
+        try:
+            with staging_path.open("wb") as out:
+                while True:
+                    chunk = await file.read(_CHUNK)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"Source file too large (limit {max_bytes} bytes).",
+                        )
+                    digest.update(chunk)
+                    out.write(chunk)
+        except BaseException:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+
+        if total == 0:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise HTTPException(status_code=422, detail="Uploaded file is empty.")
+
+        sha256 = digest.hexdigest()
+        existing = _find_by_hash(session, project.id, sha256)
+        if existing is not None:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            response.status_code = 200
+            return _summary(existing)
+
+        source_id = uuid.uuid4().hex
+        final_dir = sources_dir(settings.projects_dir, project.id) / source_id
+        final_dir.mkdir(parents=True, exist_ok=True)
+        os.replace(staging_path, final_dir / safe_name)
         shutil.rmtree(staging_dir, ignore_errors=True)
-        raise
+
+        row = SourceAnalysis(
+            id=source_id,
+            project_id=project.id,
+            filename=safe_name,
+            size_bytes=total,
+            sha256=sha256,
+        )
+        session.add(row)
+        try:
+            session.commit()
+            session.refresh(row)
+        except IntegrityError:
+            # Lost a concurrent dedup race (unique index): discard our copy
+            # and return the winner's record.
+            session.rollback()
+            shutil.rmtree(final_dir, ignore_errors=True)
+            winner = _find_by_hash(session, project.id, sha256)
+            if winner is not None:
+                response.status_code = 200
+                return _summary(winner)
+            raise HTTPException(status_code=500, detail="Could not record the uploaded source.")
+        except Exception:
+            session.rollback()
+            shutil.rmtree(final_dir, ignore_errors=True)
+            raise HTTPException(status_code=500, detail="Could not record the uploaded source.")
+
+        request.app.state.source_worker.submit(source_id)
+        return _summary(row)
     finally:
-        await file.close()
-
-    if total == 0:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        raise HTTPException(status_code=422, detail="Uploaded file is empty.")
-
-    sha256 = digest.hexdigest()
-    existing = (
-        session.query(SourceAnalysis)
-        .filter(SourceAnalysis.project_id == project.id, SourceAnalysis.sha256 == sha256)
-        .first()
-    )
-    if existing is not None:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        response.status_code = 200
-        return _summary(existing)
-
-    source_id = uuid.uuid4().hex
-    final_dir = sources_dir(settings.projects_dir, project.id) / source_id
-    final_dir.mkdir(parents=True, exist_ok=True)
-    os.replace(staging_path, final_dir / safe_name)
-    shutil.rmtree(staging_dir, ignore_errors=True)
-
-    row = SourceAnalysis(
-        id=source_id,
-        project_id=project.id,
-        filename=safe_name,
-        size_bytes=total,
-        sha256=sha256,
-    )
-    session.add(row)
-    try:
-        session.commit()
-        session.refresh(row)
-    except Exception:
-        session.rollback()
-        shutil.rmtree(final_dir, ignore_errors=True)
-        raise HTTPException(status_code=500, detail="Could not record the uploaded source.")
-
-    request.app.state.source_worker.submit(source_id)
-    return _summary(row)
+        await form.close()
 
 
 @router.get("/projects/{project_id}/sources", response_model=list[SourceSummaryOut])
@@ -201,14 +236,25 @@ def retry_source(
     session: Session = Depends(get_session),
 ):
     row = _get_source(session, project_id, source_id)
-    if row.status not in ("FAILED", "CANCELLED"):
-        raise HTTPException(status_code=409, detail="Only failed or cancelled sources can be retried.")
-    row.status = "QUEUED"
-    row.phase = "queued"
-    row.error = None
-    row.cancel_requested = False
-    row.finished_at = None
+    # Conditional transition (Stage 6.1B): exactly one concurrent retry wins;
+    # losers observe rowcount 0 and receive a conflict.
+    claimed = session.execute(
+        update(SourceAnalysis)
+        .where(
+            SourceAnalysis.id == row.id,
+            SourceAnalysis.status.in_(["FAILED", "CANCELLED"]),
+        )
+        .values(
+            status="QUEUED",
+            phase="queued",
+            error=None,
+            cancel_requested=False,
+            finished_at=None,
+        )
+    )
     session.commit()
+    if claimed.rowcount != 1:
+        raise HTTPException(status_code=409, detail="Only failed or cancelled sources can be retried.")
     session.refresh(row)
     request.app.state.source_worker.submit(row.id)
     return _summary(row)

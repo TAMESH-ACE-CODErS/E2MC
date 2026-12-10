@@ -11,11 +11,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from .config import Settings, get_settings
-from .db import Base, build_engine, build_session_factory
+from .db import Base, build_engine, build_session_factory, ensure_source_dedup_index
 from .media import router as media_router
 from .middleware import OriginGuardMiddleware, RequestSizeLimitMiddleware
-from .routers import assets, jobs, production, projects, scenes, scripts, sources
+from .routers import assets, highlights, jobs, production, projects, scenes, scripts, sources
 from .services import ai_service, transcription
+from .services.highlight_worker import HighlightWorker
 from .services.job_worker import JobWorker
 from .services.source_worker import SourceWorker
 
@@ -32,28 +33,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     engine = build_engine(settings)
     Base.metadata.create_all(engine)
+    ensure_source_dedup_index(engine)
     session_factory = build_session_factory(engine)
     worker = JobWorker(session_factory, settings.projects_dir)
     transcriber = transcription.build_transcriber(settings)
     source_worker = SourceWorker(session_factory, settings.projects_dir, transcriber=transcriber)
 
+    ai_provider = ai_service.build_provider(settings)
+    highlight_worker = HighlightWorker(session_factory, provider=ai_provider)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         worker.start()
         source_worker.start()
+        highlight_worker.start()
         try:
             yield
         finally:
             worker.stop()
             source_worker.stop()
+            highlight_worker.stop()
 
     app = FastAPI(title="E2MC API", version="0.2.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.session_factory = session_factory
     app.state.worker = worker
     app.state.source_worker = source_worker
+    app.state.highlight_worker = highlight_worker
     app.state.transcriber = transcriber
-    app.state.ai_provider = ai_service.build_provider(settings)
+    app.state.ai_provider = ai_provider
 
     app.add_middleware(
         CORSMiddleware,
@@ -100,6 +108,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(assets.router)
     app.include_router(production.router)
     app.include_router(sources.router)
+    app.include_router(highlights.router)
     app.include_router(media_router)
 
     @app.get("/api/health")

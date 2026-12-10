@@ -71,6 +71,23 @@ function baseRoutes(overrides: Array<[string, (init?: RequestInit) => Response]>
       string,
       (init?: RequestInit) => Response,
     ],
+    [
+      "/highlights",
+      () =>
+        jsonResponse({
+          source_id: "src1",
+          status: "NOT_STARTED",
+          phase: "not_started",
+          method: null,
+          detector_version: null,
+          note: null,
+          error: null,
+          candidate_count: 0,
+          candidates: [],
+          created_at: null,
+          updated_at: null,
+        }),
+    ] as [string, (init?: RequestInit) => Response],
     ["/sources", () => jsonResponse([])] as [string, (init?: RequestInit) => Response],
     ["/api/projects/proj1/scenes", () => jsonResponse(sceneList())] as [
       string,
@@ -420,5 +437,124 @@ describe("Production page", () => {
     await user.click(screen.getByRole("button", { name: /bad\.mp4/ }));
     expect(await screen.findByText(/Could not probe source media/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Retry processing" })).toBeInTheDocument();
+  });
+
+  const completedSource = {
+    id: "src1",
+    filename: "trip.mp4",
+    size_bytes: 2048,
+    sha256: "abc",
+    status: "COMPLETED",
+    phase: "completed",
+    duration_seconds: 64,
+    width: 320,
+    height: 240,
+    transcript_status: "ok",
+    transcript_segments: 9,
+    scene_count: 4,
+    error: null,
+    created_at: "2026-12-10T10:00:00Z",
+    updated_at: "2026-12-10T10:01:00Z",
+  };
+
+  it("runs highlight analysis and shows ranked candidates", async () => {
+    const notStarted = {
+      source_id: "src1",
+      status: "NOT_STARTED",
+      phase: "not_started",
+      method: null,
+      detector_version: null,
+      note: null,
+      error: null,
+      candidate_count: 0,
+      candidates: [],
+      created_at: null,
+      updated_at: null,
+    };
+    const completed = {
+      ...notStarted,
+      status: "COMPLETED",
+      phase: "completed",
+      method: "deterministic",
+      detector_version: "highlights-v1",
+      candidate_count: 1,
+      candidates: [
+        {
+          id: "h1",
+          rank: 1,
+          start_seconds: 4,
+          end_seconds: 31,
+          duration_seconds: 27,
+          score: 0.82,
+          components: { hook: 0.9, information: 0.8 },
+          title: "Have you ever wondered why videos stop growing",
+          rationale: "Opens with a strong hook; packed with concrete detail.",
+          evidence: [
+            {
+              start: 4,
+              end: 9,
+              text: "Have you ever wondered why your videos stop growing at a thousand views?",
+            },
+          ],
+          scenes: [0, 1],
+          standalone: true,
+        },
+      ],
+    };
+    let current: Record<string, unknown> = notStarted;
+    routedFetch(
+      baseRoutes([
+        [
+          "/highlights",
+          (init?: RequestInit) => {
+            if (init?.method === "POST") current = completed;
+            return jsonResponse(current);
+          },
+        ],
+        ["/sources", () => jsonResponse([completedSource])],
+      ]),
+    );
+    const user = userEvent.setup();
+    render(<ProductionPage />);
+    await screen.findByText("trip.mp4");
+    await user.click(screen.getByRole("button", { name: /trip\.mp4/ }));
+    await user.click(await screen.findByRole("button", { name: "Find highlights" }));
+    expect(
+      await screen.findByText("Have you ever wondered why videos stop growing"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/0:04–0:31/)).toBeInTheDocument();
+    expect(screen.getByText("82%")).toBeInTheDocument();
+    expect(screen.getByText(/Opens with a strong hook/)).toBeInTheDocument();
+  });
+
+  it("shows failed highlight analysis with retry", async () => {
+    routedFetch(
+      baseRoutes([
+        [
+          "/highlights",
+          () =>
+            jsonResponse({
+              source_id: "src1",
+              status: "FAILED",
+              phase: "generating",
+              method: null,
+              detector_version: null,
+              note: null,
+              error: "Analysis validation failed.",
+              candidate_count: 0,
+              candidates: [],
+              created_at: "2026-12-10T10:00:00Z",
+              updated_at: "2026-12-10T10:01:00Z",
+            }),
+        ],
+        ["/sources", () => jsonResponse([completedSource])],
+      ]),
+    );
+    const user = userEvent.setup();
+    render(<ProductionPage />);
+    await screen.findByText("trip.mp4");
+    await user.click(screen.getByRole("button", { name: /trip\.mp4/ }));
+    expect(await screen.findByText(/Analysis validation failed/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry highlights" })).toBeInTheDocument();
   });
 });

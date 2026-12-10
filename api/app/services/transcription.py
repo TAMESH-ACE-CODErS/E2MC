@@ -56,6 +56,7 @@ class HttpTranscriber:
         transport: Optional[httpx.BaseTransport] = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
+        self.base_url = self._base_url  # endpoint identity (no credential) for fingerprints
         self._api_key = api_key
         self.model = model
         self._timeout = timeout_seconds
@@ -117,6 +118,13 @@ def validate_segments(parsed, duration_seconds: Optional[float] = None) -> list[
         raise AiBadResponse("Transcription provider returned an unusable response.")
     raw = parsed.get("segments")
     if raw is None:
+        # A text-only response is an unsupported shape, not an empty
+        # transcript: never present it as a successful empty result.
+        text = parsed.get("text")
+        if isinstance(text, str) and text.strip():
+            raise AiBadResponse(
+                "Transcription provider returned an unsupported response shape."
+            )
         return []
     if not isinstance(raw, list) or len(raw) > MAX_SEGMENTS:
         raise AiBadResponse("Transcription provider returned an invalid segment list.")

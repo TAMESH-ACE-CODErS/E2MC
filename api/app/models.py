@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy import DateTime, Float, ForeignKey, Index, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -85,6 +85,12 @@ class SourceAnalysis(Base):
 
     __tablename__ = "source_analyses"
 
+    # Stage 6.1B: database-level dedup guarantee (project, content hash).
+    # Existing databases get the same index via ensure_source_dedup_index().
+    __table_args__ = (
+        Index("uq_source_project_sha", "project_id", "sha256", unique=True),
+    )
+
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     project_id: Mapped[str] = mapped_column(
         ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
@@ -103,6 +109,84 @@ class SourceAnalysis(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
     project = relationship("Project", back_populates="source_analyses")
+    highlight_analysis = relationship(
+        "HighlightAnalysis",
+        back_populates="source_analysis",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
+
+
+class HighlightAnalysis(Base):
+    """Highlight-detection lifecycle for one source analysis (Stage 6.2).
+
+    One row per source analysis (unique FK); candidates are replaced
+    atomically on each successful run.
+    """
+
+    __tablename__ = "highlight_analyses"
+
+    __table_args__ = (
+        UniqueConstraint("source_analysis_id", name="uq_highlight_per_source"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    source_analysis_id: Mapped[str] = mapped_column(
+        ForeignKey("source_analyses.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    status: Mapped[str] = mapped_column(String(20), default="QUEUED", nullable=False, index=True)
+    phase: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)
+    method: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    detector_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cancel_requested: Mapped[bool] = mapped_column(default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+    source_analysis = relationship("SourceAnalysis", back_populates="highlight_analysis")
+    candidates = relationship(
+        "HighlightCandidate",
+        back_populates="highlight_analysis",
+        cascade="all, delete-orphan",
+        order_by="HighlightCandidate.rank",
+    )
+
+
+class HighlightCandidate(Base):
+    """One ranked highlight candidate moment (Stage 6.2)."""
+
+    __tablename__ = "highlight_candidates"
+
+    __table_args__ = (
+        UniqueConstraint("highlight_analysis_id", "rank", name="uq_highlight_candidate_rank"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    highlight_analysis_id: Mapped[str] = mapped_column(
+        ForeignKey("highlight_analyses.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    rank: Mapped[int] = mapped_column(nullable=False)
+    start_seconds: Mapped[float] = mapped_column(Float, nullable=False)
+    end_seconds: Mapped[float] = mapped_column(Float, nullable=False)
+    duration_seconds: Mapped[float] = mapped_column(Float, nullable=False)
+    score: Mapped[float] = mapped_column(Float, nullable=False)
+    component_scores_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    title: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    rationale: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    evidence_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    scene_refs_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    standalone: Mapped[bool] = mapped_column(default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+    highlight_analysis = relationship("HighlightAnalysis", back_populates="candidates")
 
 
 class Job(Base):

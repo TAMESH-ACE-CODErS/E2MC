@@ -147,6 +147,41 @@ export interface SourceSummary {
   updated_at: string;
 }
 
+export interface HighlightEvidence {
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface HighlightCandidate {
+  id: string;
+  rank: number;
+  start_seconds: number;
+  end_seconds: number;
+  duration_seconds: number;
+  score: number;
+  components: Record<string, number>;
+  title: string;
+  rationale: string;
+  evidence: HighlightEvidence[];
+  scenes: number[];
+  standalone: boolean;
+}
+
+export interface HighlightDetail {
+  source_id: string;
+  status: string;
+  phase: string;
+  method: string | null;
+  detector_version: string | null;
+  note: string | null;
+  error: string | null;
+  candidate_count: number;
+  candidates: HighlightCandidate[];
+  created_at: string | null;
+  updated_at: string | null;
+}
+
 export interface SceneList {
   scenes: SceneInfo[];
   total_duration_seconds: number;

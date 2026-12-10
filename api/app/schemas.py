@@ -173,6 +173,39 @@ class SourceDetailOut(SourceSummaryOut):
     analysis: Optional[dict[str, Any]] = None
 
 
+class HighlightCandidateOut(BaseModel):
+    id: str
+    rank: int
+    start_seconds: float
+    end_seconds: float
+    duration_seconds: float
+    score: float
+    components: dict[str, float]
+    title: str
+    rationale: str
+    evidence: list[dict[str, Any]]
+    scenes: list[int]
+    standalone: bool
+
+
+class HighlightDetailOut(BaseModel):
+    source_id: str
+    status: str
+    phase: str
+    method: Optional[str] = None
+    detector_version: Optional[str] = None
+    note: Optional[str] = None
+    error: Optional[str] = None
+    candidate_count: int = 0
+    candidates: list[HighlightCandidateOut] = []
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+    @field_serializer("created_at", "updated_at")
+    def _serialize_times(self, value: Optional[datetime]) -> Optional[str]:
+        return _utc_iso(value) if value is not None else None
+
+
 class SceneAssistRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

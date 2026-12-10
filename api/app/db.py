@@ -2,7 +2,8 @@
 
 from pathlib import Path
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from .config import Settings
@@ -35,3 +36,27 @@ def build_engine(settings: Settings):
 
 def build_session_factory(engine):
     return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+
+def ensure_source_dedup_index(engine) -> None:
+    """Create the (project_id, sha256) unique index on existing databases.
+
+    Fresh databases already get it from the model via create_all(). If
+    existing rows violate uniqueness, fail loudly with a clear message —
+    never silently delete or merge user source records.
+    """
+    if not engine.url.get_dialect().name.startswith("sqlite"):
+        return
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_source_project_sha "
+                    "ON source_analyses (project_id, sha256)"
+                )
+            )
+    except IntegrityError as exc:
+        raise RuntimeError(
+            "Duplicate source rows exist for the same project and content hash; "
+            "resolve the duplicates before starting E2MC (no data was changed)."
+        ) from exc

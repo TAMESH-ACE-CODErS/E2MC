@@ -5,7 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import { StatusChip } from "@/components/StatusChip";
 import { api, ApiError } from "@/lib/api";
 import { formatBytes, formatDate } from "@/lib/format";
-import type { SourceSummary } from "@/lib/types";
+import type { HighlightDetail, SourceSummary } from "@/lib/types";
 
 const PHASE_LABELS: Record<string, string> = {
   queued: "Queued",
@@ -20,6 +20,200 @@ const PHASE_LABELS: Record<string, string> = {
 };
 
 const ACTIVE_STATUSES = new Set(["QUEUED", "RUNNING"]);
+
+function formatClock(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+const HIGHLIGHT_PHASES: Record<string, string> = {
+  queued: "Queued",
+  generating: "Finding candidate moments…",
+  refining: "Reviewing candidates…",
+  finalizing: "Finalizing…",
+  completed: "Completed",
+  failed: "Failed",
+  cancelled: "Cancelled",
+  not_started: "Not started",
+};
+
+function HighlightPanel({ projectId, sourceId }: { projectId: string; sourceId: string }) {
+  const [detail, setDetail] = useState<HighlightDetail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      setDetail(await api.getHighlights(projectId, sourceId));
+      setError(null);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to load highlights.");
+    }
+  }, [projectId, sourceId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const active = detail !== null && ACTIVE_STATUSES.has(detail.status);
+  useEffect(() => {
+    if (!active) return;
+    const timer = setInterval(() => {
+      void load();
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [active, load]);
+
+  async function act(fn: () => Promise<HighlightDetail>, fallback: string) {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      setDetail(await fn());
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : fallback);
+      await load();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (error && detail === null) {
+    return (
+      <div className="highlight-block">
+        <div className="job-error">{error}</div>
+        <div className="job-actions">
+          <button className="btn btn-sm" onClick={() => void load()}>
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
+  if (detail === null) {
+    return (
+      <div className="highlight-block">
+        <p className="loading">Loading highlights…</p>
+      </div>
+    );
+  }
+
+  const phaseLabel = HIGHLIGHT_PHASES[detail.phase] ?? detail.phase;
+
+  return (
+    <div className="highlight-block">
+      <div className="highlight-head">
+        <span className="meta-label">Highlights</span>
+        {detail.status === "COMPLETED" && detail.method && (
+          <span className="highlight-method">
+            {detail.method === "ai-assisted" ? "AI-assisted" : "Deterministic"}
+          </span>
+        )}
+      </div>
+
+      {error && <div className="job-error">{error}</div>}
+
+      {detail.status === "NOT_STARTED" && (
+        <>
+          <p className="notice">Find the most valuable moments in this transcript for review.</p>
+          <div className="job-actions">
+            <button
+              className="btn btn-sm"
+              disabled={busy}
+              onClick={() =>
+                void act(() => api.triggerHighlights(projectId, sourceId), "Failed to start highlight analysis.")
+              }
+            >
+              {busy ? "Starting…" : "Find highlights"}
+            </button>
+          </div>
+        </>
+      )}
+
+      {ACTIVE_STATUSES.has(detail.status) && (
+        <>
+          <p className="notice" role="status">
+            {phaseLabel}
+          </p>
+          <div className="job-actions">
+            <button
+              className="btn btn-sm"
+              disabled={busy}
+              onClick={() =>
+                void act(() => api.cancelHighlights(projectId, sourceId), "Failed to cancel highlight analysis.")
+              }
+            >
+              {busy ? "Cancelling…" : "Cancel analysis"}
+            </button>
+          </div>
+        </>
+      )}
+
+      {(detail.status === "FAILED" || detail.status === "CANCELLED") && (
+        <>
+          {detail.error && <div className="job-error">{detail.error}</div>}
+          <p className="notice">
+            {detail.status === "FAILED"
+              ? `Analysis stopped during: ${phaseLabel}.`
+              : "Analysis was cancelled."}
+          </p>
+          <div className="job-actions">
+            <button
+              className="btn btn-sm"
+              disabled={busy}
+              onClick={() =>
+                void act(() => api.retryHighlights(projectId, sourceId), "Failed to retry highlight analysis.")
+              }
+            >
+              {busy ? "Retrying…" : "Retry highlights"}
+            </button>
+          </div>
+        </>
+      )}
+
+      {detail.status === "COMPLETED" && (
+        <>
+          {detail.note && <p className="notice">{detail.note}</p>}
+          {detail.candidates.length === 0 && !detail.note && (
+            <p className="notice">No highlight candidates above the quality bar.</p>
+          )}
+          <ol className="highlight-list">
+            {detail.candidates.map((cand) => (
+              <li key={cand.id} className="highlight-item">
+                <div className="highlight-title-row">
+                  <span className="highlight-rank">#{cand.rank}</span>
+                  <span className="highlight-title">{cand.title}</span>
+                  <span className="highlight-score">{Math.round(cand.score * 100)}%</span>
+                </div>
+                <div className="highlight-meta">
+                  {formatClock(cand.start_seconds)}–{formatClock(cand.end_seconds)} ·{" "}
+                  {Math.round(cand.duration_seconds)}s
+                  {cand.scenes.length > 0 &&
+                    ` · Scenes ${cand.scenes.map((s) => s + 1).join(", ")}`}
+                  {!cand.standalone && " · needs context"}
+                </div>
+                <p className="highlight-rationale">{cand.rationale}</p>
+                {cand.evidence.length > 0 && (
+                  <details className="highlight-evidence">
+                    <summary>Transcript evidence</summary>
+                    {cand.evidence.map((quote, i) => (
+                      <p key={i} className="highlight-quote">
+                        <span className="highlight-quote-time">{formatClock(quote.start)}</span> “
+                        {quote.text}”
+                      </p>
+                    ))}
+                  </details>
+                )}
+              </li>
+            ))}
+          </ol>
+        </>
+      )}
+    </div>
+  );
+}
 
 export function SourceVideos({ projectId }: { projectId: string }) {
   const [sources, setSources] = useState<SourceSummary[] | null>(null);
@@ -256,6 +450,9 @@ export function SourceVideos({ projectId }: { projectId: string }) {
                       </button>
                     )}
                   </div>
+                  {source.status === "COMPLETED" && (
+                    <HighlightPanel projectId={projectId} sourceId={source.id} />
+                  )}
                 </div>
               )}
             </div>
