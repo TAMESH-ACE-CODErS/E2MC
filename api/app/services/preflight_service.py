@@ -69,6 +69,13 @@ def run_preflight(document: dict, project_dir: Path) -> PreflightResult:
     if not get_ffprobe():
         blocking.append("FFprobe is not available.")
 
+    short_source = next((s for s in loaded.scenes if s.id == loaded.short.source_scene_id), None)
+    if short_source is not None and loaded.short.duration_seconds > short_source.duration_seconds + 1e-6:
+        warnings.append(
+            f"Short duration ({loaded.short.duration_seconds}s) is longer than its source scene "
+            f"{short_source.id} ({short_source.duration_seconds}s); it will extend beyond the scene."
+        )
+
     assets_dir = (project_dir / "assets").resolve()
     for scene in loaded.scenes:
         issues: list[str] = []

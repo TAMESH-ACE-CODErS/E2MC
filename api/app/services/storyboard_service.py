@@ -142,6 +142,20 @@ class StoryboardService:
         self.find(scene_id)
         self.document["scenes"] = [s for s in self.scenes if s["id"] != scene_id]
 
+    def update_short(
+        self,
+        source_scene_id: Optional[str] = None,
+        duration_seconds: Optional[float] = None,
+    ) -> dict:
+        """Change which scene the short is cut from and for how long."""
+        short = self.document["short"]
+        if source_scene_id is not None:
+            self.find(source_scene_id)
+            short["source_scene_id"] = source_scene_id
+        if duration_seconds is not None:
+            short["duration_seconds"] = float(duration_seconds)
+        return short
+
     def reorder(self, order: List[str]) -> None:
         ids = [s["id"] for s in self.scenes]
         if sorted(order) != sorted(ids) or len(set(order)) != len(order):

@@ -166,3 +166,8 @@ class SceneImportPreview(BaseModel):
     mode: str
     scenes: list[SceneOut]
     total_duration_seconds: float
+
+
+class ShortUpdate(BaseModel):
+    source_scene_id: Optional[str] = Field(default=None, max_length=64)
+    duration_seconds: Optional[float] = Field(default=None, gt=0, le=3600)

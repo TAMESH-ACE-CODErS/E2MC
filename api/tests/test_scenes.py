@@ -147,3 +147,47 @@ def test_import_replace(client, project):
 def test_import_without_script_conflicts(client, project):
     resp = client.post(f"/api/projects/{project['id']}/scenes/import", json={"mode": "append"})
     assert resp.status_code == 409
+
+def test_update_short_settings(client, project):
+    resp = client.patch(
+        f"/api/projects/{project['id']}/short",
+        json={"source_scene_id": "scene_02", "duration_seconds": 4},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["document"]["short"]["source_scene_id"] == "scene_02"
+    assert data["document"]["short"]["duration_seconds"] == 4.0
+    document = _project_document(client, project["id"])
+    assert document["short"]["source_scene_id"] == "scene_02"
+    assert document["short"]["duration_seconds"] == 4.0
+
+
+def test_update_short_clamps_to_source_duration(client, project):
+    resp = client.patch(
+        f"/api/projects/{project['id']}/short",
+        json={"source_scene_id": "scene_01", "duration_seconds": 999},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["document"]["short"]["duration_seconds"] == 12.0
+
+
+def test_update_short_unknown_scene_rejected(client, project):
+    before = _project_document(client, project["id"])
+    resp = client.patch(
+        f"/api/projects/{project['id']}/short", json={"source_scene_id": "nope"}
+    )
+    assert resp.status_code == 422
+    assert _project_document(client, project["id"]) == before
+
+
+def test_update_short_invalid_duration_rejected(client, project):
+    resp = client.patch(f"/api/projects/{project['id']}/short", json={"duration_seconds": 0})
+    assert resp.status_code == 422
+
+
+def test_preflight_warns_when_short_exceeds_source(client, project):
+    document = _project_document(client, project["id"])
+    document["short"]["duration_seconds"] = 99
+    assert client.patch(f"/api/projects/{project['id']}", json={"document": document}).status_code == 200
+    data = client.get(f"/api/projects/{project['id']}/preflight").json()
+    assert any("longer than its source scene" in warning for warning in data["warnings"])
