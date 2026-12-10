@@ -1,0 +1,244 @@
+"""Optional AI script assistance (Stage 5.1).
+
+A thin provider protocol plus one OpenAI-compatible implementation. The
+service only ever returns *proposals* — it performs no database writes, so
+an AI failure can never corrupt projects, scripts, storyboards or renders.
+Provider credentials come from server-side settings and are never logged
+or returned to clients.
+"""
+
+import json
+import logging
+import time
+from dataclasses import dataclass
+from typing import Optional, Protocol
+from urllib.parse import urlparse
+
+import httpx
+
+logger = logging.getLogger("e2mc.ai")
+
+MAX_TITLE_CHARS = 200
+MAX_CONTENT_CHARS = 20_000
+MAX_OUTPUT_TOKENS = 2500
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+_SYSTEM_PROMPT = (
+    "You write narration scripts for short documentary videos. "
+    'Respond with JSON only, exactly: {"title": string, "content": string}. '
+    "The content is Markdown: use # headings for scene sections and blank "
+    "lines between paragraphs. Keep it concise (roughly 150-400 words) "
+    "unless asked otherwise. Do not include explanations outside the JSON."
+)
+
+
+class AiError(Exception):
+    """Base class for controlled AI failures surfaced to the router."""
+
+
+class AiTimeout(AiError):
+    pass
+
+
+class AiProviderError(AiError):
+    pass
+
+
+class AiBadResponse(AiError):
+    pass
+
+
+@dataclass
+class AiProposal:
+    title: str
+    content: str
+    model: str
+
+
+class AiProvider(Protocol):
+    model: str
+
+    def complete(self, *, system: str, user: str) -> tuple[str, Optional[int]]:
+        """Return (assistant text, total token usage if the provider reports it)."""
+        ...
+
+
+def _is_loopback(host: Optional[str]) -> bool:
+    return (host or "").lower() in LOOPBACK_HOSTS
+
+
+def build_provider(settings, transport: Optional[httpx.BaseTransport] = None) -> Optional["OpenAICompatibleProvider"]:
+    """Build the configured provider, or None when AI is unavailable.
+
+    Safe-by-default: disabled unless enabled, a model is set, the base URL
+    is https (or http on loopback only), and remote providers have a key.
+    """
+    if not getattr(settings, "ai_enabled", False):
+        return None
+    model = (getattr(settings, "ai_model", "") or "").strip()
+    if not model:
+        return None
+    base_url = (getattr(settings, "ai_base_url", "") or "").strip().rstrip("/")
+    parsed = urlparse(base_url)
+    if not parsed.hostname:
+        return None
+    api_key = getattr(settings, "ai_api_key", "") or ""
+    if parsed.scheme == "https":
+        if not api_key:
+            return None
+    elif parsed.scheme == "http" and _is_loopback(parsed.hostname):
+        pass  # Local compatible server; a key is optional.
+    else:
+        return None
+    return OpenAICompatibleProvider(
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        timeout_seconds=settings.ai_timeout_seconds,
+        transport=transport,
+    )
+
+
+class OpenAICompatibleProvider:
+    """Minimal chat-completions client for OpenAI-compatible HTTP APIs."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout_seconds: float,
+        transport: Optional[httpx.BaseTransport] = None,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._api_key = api_key
+        self.model = model
+        self._timeout = timeout_seconds
+        self._transport = transport
+
+    def complete(self, *, system: str, user: str) -> tuple[str, Optional[int]]:
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "temperature": 0.7,
+            "max_tokens": MAX_OUTPUT_TOKENS,
+        }
+        try:
+            with httpx.Client(timeout=self._timeout, transport=self._transport) as client:
+                response = client.post(
+                    f"{self._base_url}/chat/completions", json=payload, headers=headers
+                )
+                response.raise_for_status()
+        except httpx.TimeoutException as exc:
+            raise AiTimeout("AI provider timed out.") from exc
+        except httpx.HTTPError as exc:
+            raise AiProviderError("AI provider request failed.") from exc
+
+        try:
+            data = response.json()
+            text = data["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise AiBadResponse("AI provider returned an unusable response.") from exc
+        if not isinstance(text, str):
+            raise AiBadResponse("AI provider returned an unusable response.")
+        usage = data.get("usage") if isinstance(data, dict) else None
+        tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+        return text, tokens if isinstance(tokens, int) else None
+
+
+def _log(project_id: str, mode: str, model: str, latency_ms: int, outcome: str, tokens: Optional[int]) -> None:
+    logger.info(
+        "ai assist project=%s mode=%s model=%s latency_ms=%d outcome=%s tokens=%s",
+        project_id,
+        mode,
+        model,
+        latency_ms,
+        outcome,
+        tokens if tokens is not None else "-",
+    )
+
+
+def _strip_fences(text: str) -> str:
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        return "\n".join(lines).strip()
+    return stripped
+
+
+def parse_proposal(text: str, fallback_title: str) -> AiProposal:
+    """Parse provider output into a validated proposal (never truncates)."""
+    candidate = _strip_fences(text or "")
+    title = (fallback_title or "").strip()
+    content = candidate
+    if candidate.startswith("{"):
+        try:
+            data = json.loads(candidate)
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and isinstance(data.get("content"), str):
+            content = data["content"]
+            if isinstance(data.get("title"), str) and data["title"].strip():
+                title = data["title"].strip()
+    content = content.strip()
+    title = title.strip() or "Untitled script"
+    if not content:
+        raise AiBadResponse("AI provider returned an empty response.")
+    if len(title) > MAX_TITLE_CHARS:
+        raise AiBadResponse("AI provider returned an over-long title.")
+    if len(content) > MAX_CONTENT_CHARS:
+        raise AiBadResponse("AI provider returned over-long content.")
+    return AiProposal(title=title, content=content, model="")
+
+
+def assist_script(
+    provider: AiProvider,
+    *,
+    project_id: str,
+    project_title: str,
+    project_description: str,
+    mode: str,
+    brief: str,
+    content: str = "",
+) -> AiProposal:
+    """Return a validated draft proposal. Performs no persistence."""
+    context = (
+        f"Project title: {project_title or '(untitled)'}\n"
+        f"Project description: {project_description or '(none)'}\n"
+    )
+    if mode == "rewrite":
+        user = (
+            f"{context}\nCurrent script:\n{content}\n\n"
+            f"Rewrite instruction:\n{brief}\n\n"
+            "Rewrite the script accordingly. Keep the same title unless a better one fits."
+        )
+    else:
+        user = f"{context}\nBrief:\n{brief}\n\nWrite the script draft now."
+
+    started = time.monotonic()
+    try:
+        text, tokens = provider.complete(system=_SYSTEM_PROMPT, user=user)
+    except AiTimeout:
+        _log(project_id, mode, provider.model, int((time.monotonic() - started) * 1000), "timeout", None)
+        raise
+    except AiError:
+        _log(project_id, mode, provider.model, int((time.monotonic() - started) * 1000), "provider_error", None)
+        raise
+
+    try:
+        proposal = parse_proposal(text, fallback_title=project_title)
+    except AiBadResponse:
+        _log(project_id, mode, provider.model, int((time.monotonic() - started) * 1000), "bad_response", tokens)
+        raise
+    proposal.model = provider.model
+    _log(project_id, mode, provider.model, int((time.monotonic() - started) * 1000), "success", tokens)
+    return proposal

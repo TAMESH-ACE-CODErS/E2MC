@@ -1451,6 +1451,44 @@ select.input:focus-visible {
   font-size: var(--text-xs);
 }
 
+/* ---------- stage 5.1: AI script assistant ---------- */
+
+.ai-panel {
+  margin-top: var(--space-4);
+}
+
+.ai-proposal {
+  margin-top: var(--space-4);
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-4);
+}
+
+.ai-proposal-title {
+  font-weight: 600;
+  font-size: var(--text-base);
+  margin-bottom: 4px;
+}
+
+.ai-preview {
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px;
+  max-height: 300px;
+  overflow-y: auto;
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  margin: 8px 0 12px;
+}
+
+.ai-actions {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
 .job-video {
   display: block;
   width: 100%;

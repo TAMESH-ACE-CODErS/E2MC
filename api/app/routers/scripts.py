@@ -1,11 +1,19 @@
-"""Script endpoints: one script per project."""
+"""Script endpoints: one script per project, plus optional AI proposals."""
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from ..deps import get_session
+from ..deps import get_ai_provider, get_session
 from ..models import Project, Script
-from ..schemas import SCRIPT_STATUSES, ScriptOut, ScriptUpdate
+from ..schemas import (
+    SCRIPT_STATUSES,
+    AiStatusOut,
+    ScriptAssistRequest,
+    ScriptAssistResponse,
+    ScriptOut,
+    ScriptUpdate,
+)
+from ..services import ai_service
 from ..services.script_service import script_metrics
 
 router = APIRouter(prefix="/api", tags=["scripts"])
@@ -57,3 +65,43 @@ def save_script(project_id: str, payload: ScriptUpdate, session: Session = Depen
     session.commit()
     session.refresh(script)
     return script_out(script)
+
+
+@router.get("/ai/status", response_model=AiStatusOut)
+def ai_status(provider=Depends(get_ai_provider)):
+    """Report only whether AI assistance is configured (never any secrets)."""
+    return AiStatusOut(enabled=provider is not None)
+
+
+@router.post("/projects/{project_id}/script/assist", response_model=ScriptAssistResponse)
+def script_assist(
+    project_id: str,
+    payload: ScriptAssistRequest,
+    session: Session = Depends(get_session),
+    provider=Depends(get_ai_provider),
+):
+    """Return an editable AI proposal. Never writes to the database."""
+    project = _get_project(session, project_id)
+    if provider is None:
+        raise HTTPException(status_code=503, detail="AI assistance is not configured.")
+    try:
+        proposal = ai_service.assist_script(
+            provider,
+            project_id=project.id,
+            project_title=project.name,
+            project_description=project.description,
+            mode=payload.mode,
+            brief=(payload.brief or "").strip(),
+            content=(payload.content or "").strip(),
+        )
+    except ai_service.AiTimeout as exc:
+        raise HTTPException(status_code=504, detail="AI provider timed out. Please try again.") from exc
+    except ai_service.AiBadResponse as exc:
+        raise HTTPException(
+            status_code=502, detail="AI provider returned an unusable response."
+        ) from exc
+    except ai_service.AiProviderError as exc:
+        raise HTTPException(status_code=502, detail="AI provider request failed.") from exc
+    return ScriptAssistResponse(
+        title=proposal.title, content=proposal.content, model=proposal.model
+    )

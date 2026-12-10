@@ -15,6 +15,27 @@ DEFAULT_MAX_REQUEST_BYTES = 12 * 1024 * 1024  # 12 MiB: 10 MiB asset + multipart
 MAX_CONFIGURABLE_MAX_REQUEST_BYTES = 64 * 1024 * 1024
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_ai_timeout() -> int:
+    """Read E2MC_AI_TIMEOUT_SECONDS (5-120); fall back to 30 when invalid."""
+    raw = os.environ.get("E2MC_AI_TIMEOUT_SECONDS")
+    if raw is None:
+        return 30
+    try:
+        value = int(raw)
+    except ValueError:
+        return 30
+    if value < 5 or value > 120:
+        return 30
+    return value
+
+
 def _env_max_request_bytes() -> int:
     """Read E2MC_MAX_REQUEST_BYTES; fall back to the default when invalid/unreasonable."""
     raw = os.environ.get("E2MC_MAX_REQUEST_BYTES")
@@ -38,6 +59,15 @@ class Settings:
         origins = os.environ.get("E2MC_CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
         self.cors_origins = [o.strip() for o in origins.split(",") if o.strip()]
         self.max_request_bytes = _env_max_request_bytes()
+        # Optional AI assistance (Stage 5.1). Disabled unless explicitly
+        # enabled; the API key stays server-side and is never exposed.
+        self.ai_enabled: bool = _env_bool("E2MC_AI_ENABLED")
+        self.ai_base_url: str = os.environ.get(
+            "E2MC_AI_BASE_URL", "https://api.openai.com/v1"
+        ).strip().rstrip("/")
+        self.ai_api_key: str = os.environ.get("E2MC_AI_API_KEY", "")
+        self.ai_model: str = os.environ.get("E2MC_AI_MODEL", "").strip()
+        self.ai_timeout_seconds: int = _env_ai_timeout()
 
     @property
     def projects_dir(self) -> Path:

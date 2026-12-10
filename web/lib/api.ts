@@ -1,4 +1,5 @@
 import type {
+  AiStatus,
   Asset,
   Job,
   Preflight,
@@ -7,6 +8,7 @@ import type {
   SceneImportPreview,
   SceneList,
   Script,
+  ScriptAssistResponse,
 } from "./types";
 
 export const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
@@ -84,6 +86,15 @@ export const api = {
   saveScript: (projectId: string, payload: { title: string; content: string; status: string }) =>
     request<Script>(`/api/projects/${projectId}/script`, {
       method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  getAiStatus: () => request<AiStatus>("/api/ai/status"),
+  assistScript: (
+    projectId: string,
+    payload: { mode: "generate" | "rewrite"; brief: string; content?: string },
+  ) =>
+    request<ScriptAssistResponse>(`/api/projects/${projectId}/script/assist`, {
+      method: "POST",
       body: JSON.stringify(payload),
     }),
 

@@ -15,6 +15,7 @@ from .db import Base, build_engine, build_session_factory
 from .media import router as media_router
 from .middleware import OriginGuardMiddleware, RequestSizeLimitMiddleware
 from .routers import assets, jobs, production, projects, scenes, scripts
+from .services import ai_service
 from .services.job_worker import JobWorker
 
 logger = logging.getLogger("e2mc.api")
@@ -45,6 +46,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.session_factory = session_factory
     app.state.worker = worker
+    app.state.ai_provider = ai_service.build_provider(settings)
 
     app.add_middleware(
         CORSMiddleware,

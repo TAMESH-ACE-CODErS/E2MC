@@ -11,3 +11,7 @@ def get_session(request: Request):
 
 def get_worker(request: Request):
     return request.app.state.worker
+
+
+def get_ai_provider(request: Request):
+    return getattr(request.app.state, "ai_provider", None)

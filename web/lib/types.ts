@@ -90,6 +90,16 @@ export interface Script {
   updated_at: string;
 }
 
+export interface AiStatus {
+  enabled: boolean;
+}
+
+export interface ScriptAssistResponse {
+  title: string;
+  content: string;
+  model: string;
+}
+
 export interface SceneInfo {
   id: string;
   title: string | null;

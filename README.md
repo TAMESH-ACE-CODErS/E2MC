@@ -93,6 +93,18 @@ Then open http://localhost:3000.
 
 Configuration is environment-based: `E2MC_DATA_DIR` (default `data/`), `E2MC_DATABASE_URL` (default SQLite in the data dir), `E2MC_CORS_ORIGINS`, `E2MC_MAX_REQUEST_BYTES` (default `12582912`, i.e. 12 MiB; covers the 10 MB per-file asset limit plus multipart overhead), and `NEXT_PUBLIC_API_URL` for the frontend.
 
+Optional AI script assistance (Stage 5.1) is **disabled by default** and only activates when configured server-side:
+
+```powershell
+$env:E2MC_AI_ENABLED = "true"
+$env:E2MC_AI_BASE_URL = "https://api.openai.com/v1"   # or a local OpenAI-compatible server, e.g. http://127.0.0.1:11434/v1
+$env:E2MC_AI_API_KEY = "<server-side key; never NEXT_PUBLIC_*, never committed>"
+$env:E2MC_AI_MODEL = "<model name>"
+$env:E2MC_AI_TIMEOUT_SECONDS = "30"                  # 5-120, default 30
+```
+
+Plain `http://` base URLs are accepted only for loopback hosts; remote providers require `https://` and an API key. When enabled, the Script page shows an AI draft panel: briefs/instructions and (for rewrite) script text are sent to the configured provider **only when you click "Draft with AI"**, and the returned proposal is editable in the normal editor — nothing is saved or approved automatically.
+
 Request bodies are limited to the configured global maximum (HTTP 413 when exceeded). The limit is enforced on the declared `Content-Length` when present and on the actual received body bytes. The request body is buffered up to the configured limit before the application is invoked: requests within the limit are delivered to the app; oversized or incomplete requests are rejected with 413 and the app is not invoked. Asset uploads are additionally limited to 10 MB per file by the upload validator. A rejected streamed request may cause the server to close the connection because the body is not fully consumed.
 
 ## CLI usage

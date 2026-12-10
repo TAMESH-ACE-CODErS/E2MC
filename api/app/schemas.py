@@ -1,9 +1,9 @@
 """Request/response schemas."""
 
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, field_serializer
+from pydantic import BaseModel, Field, field_serializer, model_validator
 
 
 def _utc_iso(value: datetime | None) -> str | None:
@@ -121,6 +121,30 @@ class ScriptOut(BaseModel):
     @field_serializer("created_at", "updated_at")
     def _serialize_times(self, value: datetime) -> str:
         return _utc_iso(value)
+
+
+class ScriptAssistRequest(BaseModel):
+    mode: Literal["generate", "rewrite"]
+    brief: Optional[str] = Field(default=None, max_length=2000)
+    content: Optional[str] = Field(default=None, max_length=20_000)
+
+    @model_validator(mode="after")
+    def _mode_fields(self) -> "ScriptAssistRequest":
+        if not (self.brief or "").strip():
+            raise ValueError("brief is required")
+        if self.mode == "rewrite" and not (self.content or "").strip():
+            raise ValueError("content is required for rewrite mode")
+        return self
+
+
+class ScriptAssistResponse(BaseModel):
+    title: str
+    content: str
+    model: str
+
+
+class AiStatusOut(BaseModel):
+    enabled: bool
 
 
 class SceneOut(BaseModel):
