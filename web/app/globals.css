@@ -1490,6 +1490,25 @@ select.input:focus-visible {
   flex-wrap: wrap;
 }
 
+/* ---------- stage 5.4: per-scene refinement ---------- */
+
+.ai-scene-panel {
+  border-top: 1px solid var(--border);
+  margin-top: var(--space-4);
+  padding-top: var(--space-4);
+}
+
+.ai-scene-panel h3 {
+  font-size: var(--text-base);
+  margin-bottom: var(--space-2);
+}
+
+.ai-scene-proposal {
+  margin-top: var(--space-4);
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-3);
+}
+
 .job-video {
   display: block;
   width: 100%;

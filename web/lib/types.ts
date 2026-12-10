@@ -122,6 +122,13 @@ export interface SceneInfo {
   start_seconds: number;
 }
 
+export interface SceneAssistResponse {
+  title: string;
+  subtitle: string;
+  duration_seconds: number;
+  model: string;
+}
+
 export interface SceneList {
   scenes: SceneInfo[];
   total_duration_seconds: number;

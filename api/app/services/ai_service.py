@@ -371,3 +371,145 @@ def storyboard_draft(
         raise
     _log(project_id, "storyboard", provider.model, int((time.monotonic() - started) * 1000), "success", tokens)
     return scenes, _STORYBOARD_PROMPT_VERSION
+
+
+_SCENE_REFINE_PROMPT_VERSION = "scene-refine-v1"
+_SCENE_REFINE_SYSTEM_PROMPT = (
+    "You refine one scene of a documentary storyboard script. "
+    "Respond with JSON only, exactly: "
+    '{"title": string, "subtitle": string, "duration_seconds": number}. '
+    "Preserve the scene's meaning and facts; improve clarity, pacing and "
+    "flow. The subtitle is the narration for this scene only. Keep the "
+    "duration honest for the narration length (about 2.5 words per second). "
+    "Do not include explanations outside the JSON."
+)
+_REFINE_CONTEXT_BUDGET = 8000
+
+
+@dataclass
+class SceneRefinement:
+    title: str
+    subtitle: str
+    duration_seconds: float
+    model: str = ""
+
+
+def _valid_duration(value) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+        and 0 < float(value) <= 3600
+    )
+
+
+def parse_refine_proposal(
+    text: str, *, current_title: str, current_duration: float
+) -> SceneRefinement:
+    """Validate a scene-refinement response. Structured output is strict
+    (whole proposal rejected on any invalid field); plain text falls back
+    to a subtitle-only proposal retaining current title/duration."""
+    candidate = _strip_fences(text or "")
+    title = (current_title or "").strip() or "Untitled scene"
+    subtitle = candidate
+    duration = float(current_duration)
+    if candidate.startswith("{") or candidate.startswith("["):
+        try:
+            data = json.loads(candidate)
+        except ValueError as exc:
+            if candidate.startswith("{"):
+                raise AiBadResponse("AI provider returned an unusable response.") from exc
+            data = None  # "["-led plain text (e.g. "[1] ...") keeps the fallback below
+        if data is not None:
+            if not isinstance(data, dict):
+                raise AiBadResponse("AI provider returned an unusable response.")
+            raw_subtitle = data.get("subtitle")
+            raw_title = data.get("title")
+            raw_duration = data.get("duration_seconds")
+            if not isinstance(raw_subtitle, str) or not raw_subtitle.strip():
+                raise AiBadResponse("AI provider returned an invalid scene subtitle.")
+            if raw_title is not None:
+                if not isinstance(raw_title, str) or len(raw_title) > MAX_TITLE_CHARS:
+                    raise AiBadResponse("AI provider returned an invalid scene title.")
+                if raw_title.strip():
+                    title = raw_title.strip()
+            if raw_duration is not None:
+                if not _valid_duration(raw_duration):
+                    raise AiBadResponse("AI provider returned an invalid scene duration.")
+                duration = float(raw_duration)
+            subtitle = raw_subtitle
+    subtitle = subtitle.strip()
+    if not subtitle or len(subtitle) > 5000:
+        raise AiBadResponse("AI provider returned an invalid scene subtitle.")
+    if len(title) > MAX_TITLE_CHARS:
+        raise AiBadResponse("AI provider returned an invalid scene title.")
+    return SceneRefinement(title=title, subtitle=subtitle, duration_seconds=duration)
+
+
+def _truncate(text: str, limit: int) -> str:
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
+def refine_scene(
+    provider: AiProvider,
+    *,
+    project_id: str,
+    project_title: str,
+    scene: dict,
+    previous: Optional[dict],
+    following: Optional[dict],
+    instruction: str = "",
+) -> SceneRefinement:
+    """Return a validated refinement proposal for one scene. No persistence.
+
+    Context is built server-side from persisted scene dicts and truncated
+    to a bounded budget before the provider call.
+    """
+    def _block(label: str, item: Optional[dict], narration_limit: int) -> str:
+        if not item:
+            return f"{label}: (none)\n"
+        return (
+            f"{label}:\n"
+            f"Title: {_truncate(str(item.get('title') or ''), 200)}\n"
+            f"Narration: {_truncate(str(item.get('subtitle') or ''), narration_limit)}\n"
+        )
+
+    user = (
+        f"Project title: {_truncate(project_title, 200)}\n\n"
+        + _block("Previous scene", previous, 800)
+        + "\n"
+        + (
+            f"{_block('Scene to refine', scene, 4000)}"
+            f"Duration: {scene.get('duration_seconds')}s\n"
+        )
+        + "\n"
+        + _block("Following scene", following, 800)
+    )
+    if instruction.strip():
+        user += f"\nInstruction: {instruction.strip()[:2000]}\n"
+    user += "\nRefine this scene and respond with the JSON proposal."
+    if len(user) > _REFINE_CONTEXT_BUDGET:
+        user = user[:_REFINE_CONTEXT_BUDGET]
+
+    started = time.monotonic()
+    try:
+        text, tokens = provider.complete(system=_SCENE_REFINE_SYSTEM_PROMPT, user=user)
+    except AiTimeout:
+        _log(project_id, "scene_refine", provider.model, int((time.monotonic() - started) * 1000), "timeout", None)
+        raise
+    except AiError:
+        _log(project_id, "scene_refine", provider.model, int((time.monotonic() - started) * 1000), "provider_error", None)
+        raise
+    try:
+        proposal = parse_refine_proposal(
+            text,
+            current_title=str(scene.get("title") or ""),
+            current_duration=float(scene.get("duration_seconds") or 6),
+        )
+    except AiBadResponse:
+        _log(project_id, "scene_refine", provider.model, int((time.monotonic() - started) * 1000), "bad_response", tokens)
+        raise
+    proposal.model = provider.model
+    _log(project_id, "scene_refine", provider.model, int((time.monotonic() - started) * 1000), "success", tokens)
+    return proposal

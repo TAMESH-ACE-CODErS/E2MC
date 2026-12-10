@@ -12,6 +12,8 @@ from sqlalchemy.orm import Session
 from ..deps import get_ai_provider, get_session
 from ..models import Asset, Project, utcnow
 from ..schemas import (
+    SceneAssistRequest,
+    SceneAssistResponse,
     SceneCreate,
     SceneImportPreview,
     SceneImportRequest,
@@ -246,6 +248,50 @@ def assist_storyboard(
         scenes=[StoryboardSceneProposal(**scene) for scene in scenes],
         total_duration_seconds=round(sum(s["duration_seconds"] for s in scenes), 3),
         model=provider.model,
+    )
+
+
+@router.post(
+    "/projects/{project_id}/scenes/{scene_id}/assist", response_model=SceneAssistResponse
+)
+def assist_scene(
+    project_id: str,
+    scene_id: str,
+    payload: SceneAssistRequest,
+    session: Session = Depends(get_session),
+    provider=Depends(get_ai_provider),
+):
+    """Return a refinement proposal for one scene (no writes)."""
+    project = _get_project(session, project_id)
+    if provider is None:
+        raise HTTPException(status_code=503, detail="AI assistance is not configured.")
+    scenes = _document(project)["scenes"]
+    index = next((i for i, s in enumerate(scenes) if s.get("id") == scene_id), None)
+    if index is None:
+        raise HTTPException(status_code=404, detail="Scene not found.")
+    try:
+        proposal = ai_service.refine_scene(
+            provider,
+            project_id=project.id,
+            project_title=project.name,
+            scene=scenes[index],
+            previous=scenes[index - 1] if index > 0 else None,
+            following=scenes[index + 1] if index + 1 < len(scenes) else None,
+            instruction=(payload.instruction or "").strip(),
+        )
+    except ai_service.AiTimeout as exc:
+        raise HTTPException(status_code=504, detail="AI provider timed out. Please try again.") from exc
+    except ai_service.AiBadResponse as exc:
+        raise HTTPException(
+            status_code=502, detail="AI provider returned an unusable response."
+        ) from exc
+    except ai_service.AiProviderError as exc:
+        raise HTTPException(status_code=502, detail="AI provider request failed.") from exc
+    return SceneAssistResponse(
+        title=proposal.title,
+        subtitle=proposal.subtitle,
+        duration_seconds=proposal.duration_seconds,
+        model=proposal.model,
     )
 
 

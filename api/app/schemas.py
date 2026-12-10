@@ -147,6 +147,19 @@ class AiStatusOut(BaseModel):
     enabled: bool
 
 
+class SceneAssistRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    instruction: Optional[str] = Field(default=None, max_length=2000)
+
+
+class SceneAssistResponse(BaseModel):
+    title: str
+    subtitle: str
+    duration_seconds: float
+    model: str
+
+
 class StoryboardSceneProposal(BaseModel):
     """One AI-proposed scene. Extra fields (ids, image paths) are forbidden:
     the apply endpoint treats every client field as untrusted input."""

@@ -14,6 +14,7 @@ import { formatDate } from "@/lib/format";
 import type {
   Asset,
   Project,
+  SceneAssistResponse,
   SceneImportPreview,
   SceneInfo,
   SceneList,
@@ -74,6 +75,13 @@ export default function StoryboardPage() {
   const [aiBusy, setAiBusy] = useState(false);
   const [aiPreview, setAiPreview] = useState<StoryboardAssistResponse | null>(null);
   const aiRequestRef = useRef(0);
+  const [refineInstruction, setRefineInstruction] = useState("");
+  const [refining, setRefining] = useState(false);
+  const [refineProposal, setRefineProposal] = useState<
+    (SceneAssistResponse & { sceneId: string }) | null
+  >(null);
+  const refineRequestRef = useRef(0);
+  const selectedIdRef = useRef<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [importMode, setImportMode] = useState<"append" | "replace">("append");
   const [preview, setPreview] = useState<SceneImportPreview | null>(null);
@@ -333,6 +341,50 @@ export default function StoryboardPage() {
     });
   }
 
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+    refineRequestRef.current++;
+    setRefineProposal(null);
+    setRefining(false);
+  }, [selectedId]);
+
+  useEffect(
+    () => () => {
+      refineRequestRef.current++;
+    },
+    [],
+  );
+
+  async function onRefineScene() {
+    if (refining || !selectedId) return;
+    const token = ++refineRequestRef.current;
+    const sceneId = selectedId;
+    setRefining(true);
+    setError(null);
+    try {
+      const result = await api.assistScene(id, sceneId, refineInstruction);
+      if (refineRequestRef.current !== token) return;
+      if (selectedIdRef.current !== sceneId) return;
+      setRefineProposal({ ...result, sceneId });
+    } catch (err) {
+      if (refineRequestRef.current !== token) return;
+      setError(err instanceof ApiError ? err.message : "Failed to refine scene with AI.");
+    } finally {
+      if (refineRequestRef.current === token) setRefining(false);
+    }
+  }
+
+  function onUseRefineProposal() {
+    if (!refineProposal || refineProposal.sceneId !== selectedId) return;
+    updateDraft({
+      title: refineProposal.title,
+      subtitle: refineProposal.subtitle,
+      duration: String(refineProposal.duration_seconds),
+    });
+    setRefineProposal(null);
+    setNotice("Refinement loaded into the editor. Review it, then save the scene.");
+  }
+
   async function onApplyAiStoryboard() {
     if (busy || aiBusy || !aiPreview) return;
     if (importMode === "replace" && !window.confirm("Replace all scenes with the AI draft?")) return;
@@ -584,6 +636,99 @@ export default function StoryboardPage() {
                     onClose={() => setPickerOpen(false)}
                   />
                 )}
+
+                <div className="ai-scene-panel">
+                  <h3>Refine scene with AI</h3>
+                  {aiEnabled === true && (
+                    <p className="notice" style={{ marginBottom: 10 }}>
+                      Sends this scene and its neighbours to the configured AI provider.
+                    </p>
+                  )}
+                  {aiEnabled === false && (
+                    <p className="notice" style={{ marginBottom: 10 }}>
+                      AI assistance is not configured on this server.
+                    </p>
+                  )}
+                  <div className="field">
+                    <label htmlFor="scene-refine-instruction">Refinement instruction (optional)</label>
+                    <input
+                      id="scene-refine-instruction"
+                      className="input"
+                      value={refineInstruction}
+                      maxLength={2000}
+                      onChange={(e) => setRefineInstruction(e.target.value)}
+                      placeholder="e.g. Make the narration more engaging"
+                    />
+                  </div>
+                  <div style={{ marginTop: 10 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void onRefineScene()}
+                      disabled={refining || !selectedId || aiEnabled !== true}
+                    >
+                      {refining ? "Refining…" : "Refine with AI"}
+                    </button>
+                  </div>
+                  {refineProposal && (
+                    <div className="ai-scene-proposal">
+                      <div className="field" style={{ marginBottom: 10 }}>
+                        <label htmlFor="scene-proposal-title">Proposed title</label>
+                        <input
+                          id="scene-proposal-title"
+                          className="input"
+                          value={refineProposal.title}
+                          maxLength={200}
+                          onChange={(e) =>
+                            setRefineProposal({ ...refineProposal, title: e.target.value })
+                          }
+                        />
+                      </div>
+                      <div className="field" style={{ marginBottom: 10 }}>
+                        <label htmlFor="scene-proposal-subtitle">Proposed narration</label>
+                        <textarea
+                          id="scene-proposal-subtitle"
+                          className="textarea"
+                          rows={3}
+                          value={refineProposal.subtitle}
+                          maxLength={5000}
+                          onChange={(e) =>
+                            setRefineProposal({ ...refineProposal, subtitle: e.target.value })
+                          }
+                        />
+                      </div>
+                      <div className="field" style={{ marginBottom: 12 }}>
+                        <label htmlFor="scene-proposal-duration">Proposed duration (seconds)</label>
+                        <input
+                          id="scene-proposal-duration"
+                          className="input"
+                          type="number"
+                          min="0.5"
+                          step="0.5"
+                          value={refineProposal.duration_seconds}
+                          onChange={(e) =>
+                            setRefineProposal({
+                              ...refineProposal,
+                              duration_seconds: Number(e.target.value),
+                            })
+                          }
+                        />
+                      </div>
+                      <div className="ai-actions">
+                        <button type="button" className="btn btn-primary btn-sm" onClick={onUseRefineProposal}>
+                          Use in editor
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => setRefineProposal(null)}
+                        >
+                          Discard
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
 
                 <p className="notice" style={{ marginTop: 12 }}>
                   Starts at {selected.start_seconds}s. The documentary and short durations update automatically.

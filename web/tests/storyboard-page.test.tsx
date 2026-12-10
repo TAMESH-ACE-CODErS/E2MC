@@ -231,8 +231,8 @@ describe("Storyboard page", () => {
     ]);
     render(<StoryboardPage />);
     expect(
-      await screen.findByText("AI assistance is not configured on this server."),
-    ).toBeInTheDocument();
+      await screen.findAllByText("AI assistance is not configured on this server."),
+    ).toBeTruthy();
     expect(screen.getByRole("button", { name: "Draft with AI" })).toBeDisabled();
     // Deterministic import remains available.
     expect(screen.getByRole("button", { name: "Import from script" })).toBeEnabled();
@@ -375,5 +375,150 @@ describe("Storyboard page", () => {
     expect(seenHeaders[0]?.["X-Storyboard-Revision"]).toBe("rev-1");
     // The unsaved editor content is still there for the user to retry with.
     expect(screen.getByLabelText("Subtitle / narration")).toHaveValue("My unsaved edit");
+  });
+
+  it("refines a scene into the editor draft and saves it", async () => {
+    const proposal = {
+      title: "Refined Opening",
+      subtitle: "Refined narration here.",
+      duration_seconds: 9,
+      model: "fake-1",
+    };
+    const fetchMock = routedFetch([
+      ["/api/ai/status", () => jsonResponse({ enabled: true })],
+      ["/scenes/scene_01/assist", () => jsonResponse(proposal)],
+      ["/scenes", () => jsonResponse(sceneList())],
+      ["/api/projects/proj1", () => jsonResponse(project)],
+    ]);
+    const user = userEvent.setup();
+    render(<StoryboardPage />);
+    await screen.findByRole("button", { name: /Opening/ });
+    expect(
+      screen.getByText(/Sends this scene and its neighbours to the configured AI provider/),
+    ).toBeInTheDocument();
+
+    await user.type(
+      screen.getByLabelText("Refinement instruction (optional)"),
+      "Make it punchier",
+    );
+    await user.click(screen.getByRole("button", { name: "Refine with AI" }));
+
+    const proposedSubtitle = await screen.findByLabelText("Proposed narration");
+    expect(screen.getByLabelText("Proposed title")).toHaveValue("Refined Opening");
+    await user.clear(proposedSubtitle);
+    await user.type(proposedSubtitle, "Edited proposal text.");
+    await user.click(screen.getByRole("button", { name: "Use in editor" }));
+
+    expect(screen.getByLabelText("Title")).toHaveValue("Refined Opening");
+    expect(screen.getByLabelText("Subtitle / narration")).toHaveValue("Edited proposal text.");
+    expect(screen.getByLabelText("Duration (seconds)")).toHaveValue(9);
+    // Use-in-editor goes through the recoverable local draft mechanism.
+    expect(window.localStorage.getItem("e2mc:draft:scene:proj1:scene_01")).toContain(
+      "Edited proposal text.",
+    );
+
+    await user.click(screen.getByRole("button", { name: "Save scene" }));
+    const patch = fetchMock.mock.calls.find(
+      ([, init]) => (init as RequestInit | undefined)?.method === "PATCH",
+    );
+    expect(patch).toBeTruthy();
+    expect(String((patch?.[1] as RequestInit).body)).toContain("Edited proposal text.");
+  });
+
+  it("discard leaves the scene editor unchanged", async () => {
+    routedFetch([
+      ["/api/ai/status", () => jsonResponse({ enabled: true })],
+      [
+        "/scenes/scene_01/assist",
+        () =>
+          jsonResponse({
+            title: "Other",
+            subtitle: "Replacement narration.",
+            duration_seconds: 4,
+            model: "fake-1",
+          }),
+      ],
+      ["/scenes", () => jsonResponse(sceneList())],
+      ["/api/projects/proj1", () => jsonResponse(project)],
+    ]);
+    const user = userEvent.setup();
+    render(<StoryboardPage />);
+    await screen.findByRole("button", { name: /Opening/ });
+    await user.click(screen.getByRole("button", { name: "Refine with AI" }));
+    await screen.findByLabelText("Proposed narration");
+    await user.click(screen.getByRole("button", { name: "Discard" }));
+    expect(screen.getByLabelText("Subtitle / narration")).toHaveValue("The moon rises.");
+    expect(screen.queryByLabelText("Proposed narration")).not.toBeInTheDocument();
+  });
+
+  it("shows a refinement failure without touching the editor", async () => {
+    routedFetch([
+      ["/api/ai/status", () => jsonResponse({ enabled: true })],
+      [
+        "/scenes/scene_01/assist",
+        () => jsonResponse({ detail: "AI provider timed out. Please try again." }, 504),
+      ],
+      ["/scenes", () => jsonResponse(sceneList())],
+      ["/api/projects/proj1", () => jsonResponse(project)],
+    ]);
+    const user = userEvent.setup();
+    render(<StoryboardPage />);
+    await screen.findByRole("button", { name: /Opening/ });
+    await user.click(screen.getByRole("button", { name: "Refine with AI" }));
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts.some((el) => el.textContent?.includes("timed out"))).toBe(true);
+    expect(screen.getByLabelText("Subtitle / narration")).toHaveValue("The moon rises.");
+  });
+
+  it("disables refinement when AI is not configured", async () => {
+    routedFetch([
+      ["/api/ai/status", () => jsonResponse({ enabled: false })],
+      ["/scenes", () => jsonResponse(sceneList())],
+      ["/api/projects/proj1", () => jsonResponse(project)],
+    ]);
+    render(<StoryboardPage />);
+    await screen.findByRole("button", { name: /Opening/ });
+    expect(
+      await screen.findAllByText("AI assistance is not configured on this server."),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Refine with AI" })).toBeDisabled();
+  });
+
+  it("ignores a refinement response that arrives after switching scenes", async () => {
+    const pending: { resolve?: () => void } = {};
+    const proposal = {
+      title: "Scene One Proposal",
+      subtitle: "Belongs to scene one.",
+      duration_seconds: 8,
+      model: "fake-1",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url.includes("/scenes/scene_01/assist")) {
+          return new Promise<Response>((resolve) => {
+            pending.resolve = () => resolve(jsonResponse(proposal));
+          });
+        }
+        if (url.includes("/api/ai/status")) return jsonResponse({ enabled: true });
+        if (url.includes("/scenes")) return jsonResponse(sceneList());
+        if (url.includes("/api/projects/proj1")) return jsonResponse(project);
+        throw new Error(`Unexpected fetch ${method} ${url}`);
+      }),
+    );
+    const user = userEvent.setup();
+    render(<StoryboardPage />);
+    await screen.findByRole("button", { name: /Opening/ });
+    await user.click(screen.getByRole("button", { name: "Refine with AI" }));
+    // Switch scenes while the request is still in flight.
+    await user.click(screen.getByRole("button", { name: /Scene 2/ }));
+    pending.resolve?.();
+    await new Promise((r) => setTimeout(r, 300));
+
+    // The stale proposal must not appear in (or apply to) scene 2's editor.
+    expect(screen.queryByLabelText("Proposed narration")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Subtitle / narration")).toHaveValue("The city wakes.");
   });
 });

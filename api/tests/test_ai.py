@@ -587,3 +587,178 @@ def test_storyboard_apply_unknown_project_404(client):
         json={"mode": "append", "scenes": [{"subtitle": "S.", "duration_seconds": 5, "seed": 1}]},
     )
     assert resp.status_code == 404
+
+
+# ---------------- Stage 5.4: per-scene refinement ----------------
+
+
+def _refine_json(**overrides):
+    data = {"title": "Refined", "subtitle": "Refined narration.", "duration_seconds": 8}
+    data.update(overrides)
+    return json.dumps(data)
+
+
+def test_refine_success_context_and_no_writes(client, project):
+    fake = _enable(client, FakeProvider(text=_refine_json()))
+    pid = project["id"]
+    # Default fixture document has 5 scenes; capture neighbour subtitles.
+    doc = client.get(f"/api/projects/{pid}").json()["document"]
+    subs = [s.get("subtitle") for s in doc["scenes"]]
+    before = client.get(f"/api/projects/{pid}").json()
+
+    resp = client.post(
+        f"/api/projects/{pid}/scenes/scene_03/assist",
+        json={"instruction": "Make it punchier"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data == {
+        "title": "Refined",
+        "subtitle": "Refined narration.",
+        "duration_seconds": 8.0,
+        "model": "fake-1",
+    }
+    _system, user = fake.calls[0]
+    assert subs[1] in user and subs[3] in user  # neighbours scene_02/scene_04
+    assert subs[0] not in user and subs[4] not in user  # not scene_01/scene_05
+    assert "Make it punchier" in user
+    after = client.get(f"/api/projects/{pid}").json()
+    assert after["updated_at"] == before["updated_at"]
+    assert after["document"] == before["document"]
+
+
+def test_refine_first_and_last_scene_context(client, project):
+    pid = project["id"]
+    doc = client.get(f"/api/projects/{pid}").json()["document"]
+    subs = [s.get("subtitle") for s in doc["scenes"]]
+
+    fake = _enable(client, FakeProvider(text=_refine_json()))
+    assert client.post(f"/api/projects/{pid}/scenes/scene_01/assist", json={}).status_code == 200
+    _s, user_first = fake.calls[-1]
+    assert "(none)" in user_first and subs[1] in user_first
+
+    assert client.post(f"/api/projects/{pid}/scenes/scene_05/assist", json={}).status_code == 200
+    _s, user_last = fake.calls[-1]
+    assert subs[3] in user_last and user_last.count("(none)") == 1
+
+
+def test_refine_context_truncation_bounded(client, project):
+    pid = project["id"]
+    document = client.get(f"/api/projects/{pid}").json()["document"]
+    for scene in document["scenes"]:
+        scene["subtitle"] = "word " * 900
+    assert client.patch(f"/api/projects/{pid}", json={"document": document}).status_code == 200
+
+    fake = _enable(client, FakeProvider(text=_refine_json()))
+    resp = client.post(f"/api/projects/{pid}/scenes/scene_03/assist", json={})
+    assert resp.status_code == 200
+    _s, user = fake.calls[-1]
+    assert len(user) <= 8500
+    assert "…" in user  # truncation actually engaged
+
+
+def test_refine_unknown_project_and_scene(client, project):
+    _enable(client, FakeProvider())
+    assert client.post("/api/projects/nope/scenes/scene_01/assist", json={}).status_code == 404
+    assert (
+        client.post(f"/api/projects/{project['id']}/scenes/nope/assist", json={}).status_code
+        == 404
+    )
+
+
+def test_refine_disabled_and_instruction_limit(client, project):
+    assert client.post(
+        f"/api/projects/{project['id']}/scenes/scene_01/assist", json={}
+    ).status_code == 503
+    _enable(client, FakeProvider())
+    assert client.post(
+        f"/api/projects/{project['id']}/scenes/scene_01/assist",
+        json={"instruction": "x" * 2001},
+    ).status_code == 422
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"title": "T", "subtitle": "S.", "duration_seconds": true}',
+        '{"title": "T", "subtitle": "S.", "duration_seconds": NaN}',
+        '{"title": "T", "subtitle": "S.", "duration_seconds": Infinity}',
+        '{"title": "T", "subtitle": "S.", "duration_seconds": 0}',
+        '{"title": "T", "subtitle": "S.", "duration_seconds": 3601}',
+        '{"title": "' + "x" * 201 + '", "subtitle": "S.", "duration_seconds": 5}',
+        '{"title": "T", "subtitle": "' + "x" * 5001 + '", "duration_seconds": 5}',
+        '{"title": "T", "duration_seconds": 5}',
+        '{"subtitle": "", "duration_seconds": 5}',
+        "   ",
+    ],
+)
+def test_refine_invalid_proposals_rejected(client, project, text):
+    if "NaN" in text or "Infinity" in text:
+        payload_text = text
+        fake = FakeProvider(text=payload_text)
+    else:
+        fake = FakeProvider(text=text)
+    _enable(client, fake)
+    resp = client.post(f"/api/projects/{project['id']}/scenes/scene_01/assist", json={})
+    assert resp.status_code == 502
+
+
+def test_refine_plain_text_fallback_retains_title_and_duration(client, project):
+    _enable(client, FakeProvider(text="Just better narration."))
+    doc = client.get(f"/api/projects/{project['id']}").json()["document"]
+    current = doc["scenes"][0]
+    resp = client.post(f"/api/projects/{project['id']}/scenes/scene_01/assist", json={})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["subtitle"] == "Just better narration."
+    assert data["duration_seconds"] == float(current["duration_seconds"])
+    assert data["title"] == (current.get("title") or "Untitled scene")
+
+
+def test_refine_failure_mapping_and_no_writes(client, project, settings):
+    pid = project["id"]
+    before = client.get(f"/api/projects/{pid}").json()
+    for error, expected in [
+        (ai_service.AiTimeout("t"), 504),
+        (ai_service.AiProviderError("p"), 502),
+    ]:
+        _enable(client, FakeProvider(error=error))
+        resp = client.post(f"/api/projects/{pid}/scenes/scene_01/assist", json={})
+        assert resp.status_code == expected
+    after = client.get(f"/api/projects/{pid}").json()
+    assert after["document"] == before["document"]
+    assert after["updated_at"] == before["updated_at"]
+
+
+# ---------------- Stage 5.4B: P3-2 JSON-shape rejection ----------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '[{"title": "T", "subtitle": "S.", "duration_seconds": 5}]',
+        "[]",
+        '{"title": "T", "duration_seconds": 5}',
+        '{"duration_seconds": 5}',
+    ],
+)
+def test_refine_rejects_structurally_invalid_json(text):
+    with pytest.raises(ai_service.AiBadResponse):
+        ai_service.parse_refine_proposal(
+            text, current_title="Orig", current_duration=6
+        )
+
+
+def test_refine_list_shape_endpoint_502(client, project):
+    _enable(client, FakeProvider(text='[{"title": "T", "subtitle": "S.", "duration_seconds": 5}]'))
+    resp = client.post(f"/api/projects/{project['id']}/scenes/scene_01/assist", json={})
+    assert resp.status_code == 502
+
+
+def test_refine_bracket_led_plain_text_keeps_fallback():
+    proposal = ai_service.parse_refine_proposal(
+        "[1] A citation-led narration.", current_title="Orig", current_duration=7
+    )
+    assert proposal.subtitle == "[1] A citation-led narration."
+    assert proposal.title == "Orig"
+    assert proposal.duration_seconds == 7.0

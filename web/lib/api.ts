@@ -5,6 +5,7 @@ import type {
   Preflight,
   Project,
   ProjectStatus,
+  SceneAssistResponse,
   SceneImportPreview,
   SceneList,
   Script,
@@ -141,6 +142,11 @@ export const api = {
   assistStoryboard: (projectId: string) =>
     request<StoryboardAssistResponse>(`/api/projects/${projectId}/storyboard/assist`, {
       method: "POST",
+    }),
+  assistScene: (projectId: string, sceneId: string, instruction?: string) =>
+    request<SceneAssistResponse>(`/api/projects/${projectId}/scenes/${sceneId}/assist`, {
+      method: "POST",
+      body: JSON.stringify({ instruction: instruction?.trim() ? instruction.trim() : undefined }),
     }),
   applyAiStoryboard: (
     projectId: string,
