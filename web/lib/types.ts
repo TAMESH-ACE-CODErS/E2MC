@@ -184,6 +184,29 @@ export interface HighlightDetail {
   updated_at: string | null;
 }
 
+export interface ClipJob {
+  id: string;
+  candidate_id: string;
+  candidate_title: string;
+  profile: string;
+  status: string;
+  phase: string;
+  requested_start: number;
+  requested_end: number;
+  requested_duration: number;
+  output_duration: number | null;
+  output_width: number | null;
+  output_height: number | null;
+  container: string | null;
+  video_codec: string | null;
+  audio_codec: string | null;
+  size_bytes: number | null;
+  error: string | null;
+  media_path: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface SceneList {
   scenes: SceneInfo[];
   total_duration_seconds: number;

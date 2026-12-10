@@ -933,6 +933,29 @@ a.btn:hover {
   color: var(--accent);
 }
 
+.clip-block {
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.clip-select {
+  accent-color: var(--accent);
+  flex: none;
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+}
+
+.clip-video {
+  margin-top: var(--space-2);
+  width: 100%;
+  max-height: 320px;
+  border-radius: var(--radius-sm);
+  background: #000;
+  display: block;
+}
+
 .job-outputs {
   margin-top: var(--space-2);
   display: flex;

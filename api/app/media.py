@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse
 router = APIRouter(tags=["media"])
 
 PROJECT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-ALLOWED_KINDS = {"assets", "exports"}
+ALLOWED_KINDS = {"assets", "exports", "clips"}
 
 
 def _not_found() -> HTTPException:

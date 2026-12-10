@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -189,6 +189,61 @@ class HighlightCandidate(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
     highlight_analysis = relationship("HighlightAnalysis", back_populates="candidates")
+
+
+class ClipJob(Base):
+    """One durable clip-generation job for a highlight candidate (Stage 6.3).
+
+    Requested timestamps are snapshotted from the candidate at trigger time
+    and are the rendering source of truth; output fields are populated only
+    after independent FFprobe/decode verification.
+    """
+
+    __tablename__ = "clip_jobs"
+
+    __table_args__ = (
+        # At most one active (QUEUED/RUNNING) job per candidate.
+        Index(
+            "uq_clip_active_candidate",
+            "candidate_id",
+            unique=True,
+            sqlite_where=text("status IN ('QUEUED', 'RUNNING')"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    source_analysis_id: Mapped[str] = mapped_column(
+        ForeignKey("source_analyses.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    highlight_analysis_id: Mapped[str] = mapped_column(
+        ForeignKey("highlight_analyses.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    candidate_id: Mapped[str] = mapped_column(
+        ForeignKey("highlight_candidates.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    profile: Mapped[str] = mapped_column(String(32), default="original", nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="QUEUED", nullable=False, index=True)
+    phase: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cancel_requested: Mapped[bool] = mapped_column(default=False, nullable=False)
+    candidate_title: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    requested_start: Mapped[float] = mapped_column(Float, nullable=False)
+    requested_end: Mapped[float] = mapped_column(Float, nullable=False)
+    requested_duration: Mapped[float] = mapped_column(Float, nullable=False)
+    output_duration: Mapped[float | None] = mapped_column(Float, nullable=True)
+    output_width: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    output_height: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    container: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    video_codec: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    audio_codec: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    size_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
 
 class Job(Base):

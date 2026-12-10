@@ -71,6 +71,10 @@ function baseRoutes(overrides: Array<[string, (init?: RequestInit) => Response]>
       string,
       (init?: RequestInit) => Response,
     ],
+    ["/highlights/clips", () => jsonResponse([])] as [
+      string,
+      (init?: RequestInit) => Response,
+    ],
     [
       "/highlights",
       () =>
@@ -573,6 +577,156 @@ describe("Production page", () => {
     await user.click(screen.getByRole("button", { name: /trip\.mp4/ }));
     expect(await screen.findByText("AI-assisted (partial)")).toBeInTheDocument();
     expect(screen.getByText("Refined Title")).toBeInTheDocument();
+  });
+
+  const highlightsCompletedDetail = {
+    source_id: "src1",
+    status: "COMPLETED",
+    phase: "completed",
+    method: "deterministic",
+    ai_refined_count: 0,
+    ai_candidate_count: 2,
+    detector_version: "highlights-v1",
+    note: null,
+    error: null,
+    candidate_count: 2,
+    candidates: [
+      {
+        id: "h1",
+        rank: 1,
+        start_seconds: 4,
+        end_seconds: 31,
+        duration_seconds: 27,
+        score: 0.82,
+        components: { hook: 0.9 },
+        title: "Have you ever wondered why videos stop growing",
+        rationale: "Opens with a strong hook.",
+        evidence: [],
+        scenes: [0, 1],
+        standalone: true,
+      },
+      {
+        id: "h2",
+        rank: 2,
+        start_seconds: 31,
+        end_seconds: 46,
+        duration_seconds: 15,
+        score: 0.4,
+        components: { completeness: 0.8 },
+        title: "Anyway let us look at some comments",
+        rationale: "A complete thought from start to finish.",
+        evidence: [],
+        scenes: [2],
+        standalone: false,
+      },
+    ],
+    created_at: "2026-12-10T10:00:00Z",
+    updated_at: "2026-12-10T10:01:00Z",
+  };
+
+  it("selects candidates, generates a clip, and previews it", async () => {
+    const completedJob = {
+      id: "clip1",
+      candidate_id: "h1",
+      candidate_title: "Have you ever wondered why videos stop growing",
+      profile: "original",
+      status: "COMPLETED",
+      phase: "completed",
+      requested_start: 4,
+      requested_end: 31,
+      requested_duration: 27,
+      output_duration: 27.04,
+      output_width: 320,
+      output_height: 240,
+      container: "mov,mp4,m4a,3gp,3g2,mj2",
+      video_codec: "h264",
+      audio_codec: "aac",
+      size_bytes: 123456,
+      error: null,
+      media_path: "/media/proj1/clips/clip1/clip.mp4",
+      created_at: "2026-12-10T10:00:00Z",
+      updated_at: "2026-12-10T10:01:00Z",
+    };
+    let jobs: unknown[] = [];
+    routedFetch(
+      baseRoutes([
+        [
+          "/highlights/clips",
+          (init?: RequestInit) => {
+            if (init?.method === "POST") {
+              jobs = [completedJob];
+              return jsonResponse({ jobs });
+            }
+            return jsonResponse(jobs);
+          },
+        ],
+        ["/highlights", () => jsonResponse(highlightsCompletedDetail)],
+        ["/sources", () => jsonResponse([completedSource])],
+      ]),
+    );
+    const user = userEvent.setup();
+    render(<ProductionPage />);
+    await screen.findByText("trip.mp4");
+    await user.click(screen.getByRole("button", { name: /trip\.mp4/ }));
+    expect(
+      await screen.findByText("Have you ever wondered why videos stop growing"),
+    ).toBeInTheDocument();
+
+    const generate = screen.getByRole("button", { name: /Generate clips/ });
+    expect(generate).toBeDisabled();
+    await user.click(
+      screen.getByRole("checkbox", { name: /Select highlight: Have you ever wondered/ }),
+    );
+    expect(screen.getByRole("button", { name: "Generate clips (1)" })).not.toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Generate clips (1)" }));
+
+    expect(await screen.findByRole("button", { name: "Preview" })).toBeInTheDocument();
+    const download = screen.getByRole("link", { name: "Download" });
+    expect(download.getAttribute("href")).toContain("/media/proj1/clips/clip1/clip.mp4");
+
+    await user.click(screen.getByRole("button", { name: "Preview" }));
+    const video = document.querySelector("video.clip-video");
+    expect(video).not.toBeNull();
+    expect(video?.getAttribute("src")).toContain("/media/proj1/clips/clip1/clip.mp4");
+    expect(video?.getAttribute("preload")).toBe("metadata");
+  });
+
+  it("shows failed clip job with retry", async () => {
+    const failedJob = {
+      id: "clip2",
+      candidate_id: "h2",
+      candidate_title: "Anyway let us look at some comments",
+      profile: "original",
+      status: "FAILED",
+      phase: "rendering",
+      requested_start: 31,
+      requested_end: 46,
+      requested_duration: 15,
+      output_duration: null,
+      output_width: null,
+      output_height: null,
+      container: null,
+      video_codec: null,
+      audio_codec: null,
+      size_bytes: null,
+      error: "Clip encoding failed.",
+      media_path: null,
+      created_at: "2026-12-10T10:00:00Z",
+      updated_at: "2026-12-10T10:01:00Z",
+    };
+    routedFetch(
+      baseRoutes([
+        ["/highlights/clips", () => jsonResponse([failedJob])],
+        ["/highlights", () => jsonResponse(highlightsCompletedDetail)],
+        ["/sources", () => jsonResponse([completedSource])],
+      ]),
+    );
+    const user = userEvent.setup();
+    render(<ProductionPage />);
+    await screen.findByText("trip.mp4");
+    await user.click(screen.getByRole("button", { name: /trip\.mp4/ }));
+    expect(await screen.findByText("Clip encoding failed.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry generation" })).toBeInTheDocument();
   });
 
   it("shows failed highlight analysis with retry", async () => {

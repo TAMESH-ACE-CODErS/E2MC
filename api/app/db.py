@@ -62,6 +62,25 @@ def ensure_source_dedup_index(engine) -> None:
         ) from exc
 
 
+def ensure_clip_active_index(engine) -> None:
+    """Create the partial unique index on existing databases (Stage 6.3).
+
+    At most one QUEUED/RUNNING clip job per candidate+profile-enforced-by-
+    application code; the index is the database-level backstop and matches
+    the model definition used for fresh databases.
+    """
+    if not engine.url.get_dialect().name.startswith("sqlite"):
+        return
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_clip_active_candidate "
+                "ON clip_jobs (candidate_id) "
+                "WHERE status IN ('QUEUED', 'RUNNING')"
+            )
+        )
+
+
 def ensure_highlight_columns(engine) -> None:
     """Add Stage 6.2B provenance columns to pre-existing highlight tables.
 

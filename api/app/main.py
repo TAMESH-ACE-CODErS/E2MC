@@ -15,13 +15,15 @@ from .db import (
     Base,
     build_engine,
     build_session_factory,
+    ensure_clip_active_index,
     ensure_highlight_columns,
     ensure_source_dedup_index,
 )
 from .media import router as media_router
 from .middleware import OriginGuardMiddleware, RequestSizeLimitMiddleware
-from .routers import assets, highlights, jobs, production, projects, scenes, scripts, sources
+from .routers import assets, clips, highlights, jobs, production, projects, scenes, scripts, sources
 from .services import ai_service, transcription
+from .services.clip_worker import ClipWorker
 from .services.highlight_worker import HighlightWorker
 from .services.job_worker import JobWorker
 from .services.source_worker import SourceWorker
@@ -41,6 +43,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     Base.metadata.create_all(engine)
     ensure_source_dedup_index(engine)
     ensure_highlight_columns(engine)
+    ensure_clip_active_index(engine)
     session_factory = build_session_factory(engine)
     worker = JobWorker(session_factory, settings.projects_dir)
     transcriber = transcription.build_transcriber(settings)
@@ -48,18 +51,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     ai_provider = ai_service.build_provider(settings)
     highlight_worker = HighlightWorker(session_factory, provider=ai_provider)
+    clip_worker = ClipWorker(session_factory, settings.projects_dir)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         worker.start()
         source_worker.start()
         highlight_worker.start()
+        clip_worker.start()
         try:
             yield
         finally:
             worker.stop()
             source_worker.stop()
             highlight_worker.stop()
+            clip_worker.stop()
 
     app = FastAPI(title="E2MC API", version="0.2.0", lifespan=lifespan)
     app.state.settings = settings
@@ -67,6 +73,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.worker = worker
     app.state.source_worker = source_worker
     app.state.highlight_worker = highlight_worker
+    app.state.clip_worker = clip_worker
     app.state.transcriber = transcriber
     app.state.ai_provider = ai_provider
 
@@ -116,6 +123,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(production.router)
     app.include_router(sources.router)
     app.include_router(highlights.router)
+    app.include_router(clips.router)
     app.include_router(media_router)
 
     @app.get("/api/health")

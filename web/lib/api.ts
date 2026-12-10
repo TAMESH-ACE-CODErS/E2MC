@@ -10,6 +10,7 @@ import type {
   SceneList,
   Script,
   ScriptAssistResponse,
+  ClipJob,
   HighlightDetail,
   SourceSummary,
   StoryboardAssistResponse,
@@ -205,6 +206,27 @@ export const api = {
   cancelHighlights: (projectId: string, sourceId: string) =>
     request<HighlightDetail>(
       `/api/projects/${projectId}/sources/${sourceId}/highlights/cancel`,
+      { method: "POST" },
+    ),
+  triggerClips: (projectId: string, sourceId: string, candidateIds: string[]) =>
+    request<{ jobs: ClipJob[] }>(
+      `/api/projects/${projectId}/sources/${sourceId}/highlights/clips`,
+      { method: "POST", body: JSON.stringify({ candidate_ids: candidateIds }) },
+    ),
+  listClips: (projectId: string, sourceId: string) =>
+    request<ClipJob[]>(`/api/projects/${projectId}/sources/${sourceId}/highlights/clips`),
+  getClip: (projectId: string, sourceId: string, clipJobId: string) =>
+    request<ClipJob>(
+      `/api/projects/${projectId}/sources/${sourceId}/highlights/clips/${clipJobId}`,
+    ),
+  cancelClip: (projectId: string, sourceId: string, clipJobId: string) =>
+    request<ClipJob>(
+      `/api/projects/${projectId}/sources/${sourceId}/highlights/clips/${clipJobId}/cancel`,
+      { method: "POST" },
+    ),
+  retryClip: (projectId: string, sourceId: string, clipJobId: string) =>
+    request<ClipJob>(
+      `/api/projects/${projectId}/sources/${sourceId}/highlights/clips/${clipJobId}/retry`,
       { method: "POST" },
     ),
   listAssets: (projectId: string) => request<Asset[]>(`/api/projects/${projectId}/assets`),

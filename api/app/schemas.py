@@ -208,6 +208,43 @@ class HighlightDetailOut(BaseModel):
         return _utc_iso(value) if value is not None else None
 
 
+class ClipTriggerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    candidate_ids: list[str] = Field(..., min_length=1, max_length=50)
+
+
+class ClipJobOut(BaseModel):
+    id: str
+    candidate_id: str
+    candidate_title: str
+    profile: str
+    status: str
+    phase: str
+    requested_start: float
+    requested_end: float
+    requested_duration: float
+    output_duration: Optional[float] = None
+    output_width: Optional[int] = None
+    output_height: Optional[int] = None
+    container: Optional[str] = None
+    video_codec: Optional[str] = None
+    audio_codec: Optional[str] = None
+    size_bytes: Optional[int] = None
+    error: Optional[str] = None
+    media_path: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+    @field_serializer("created_at", "updated_at")
+    def _serialize_times(self, value: datetime) -> str:
+        return _utc_iso(value)
+
+
+class ClipTriggerOut(BaseModel):
+    jobs: list[ClipJobOut]
+
+
 class SceneAssistRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

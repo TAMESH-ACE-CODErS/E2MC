@@ -3,9 +3,9 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { StatusChip } from "@/components/StatusChip";
-import { api, ApiError } from "@/lib/api";
+import { API_BASE, api, ApiError } from "@/lib/api";
 import { formatBytes, formatDate } from "@/lib/format";
-import type { HighlightDetail, SourceSummary } from "@/lib/types";
+import type { ClipJob, HighlightDetail, SourceSummary } from "@/lib/types";
 
 const PHASE_LABELS: Record<string, string> = {
   queued: "Queued",
@@ -39,10 +39,25 @@ const HIGHLIGHT_PHASES: Record<string, string> = {
   not_started: "Not started",
 };
 
+const CLIP_PHASES: Record<string, string> = {
+  queued: "Queued",
+  rendering: "Rendering clip…",
+  verifying: "Verifying clip…",
+  finalizing: "Finalizing…",
+  completed: "Completed",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
+
 function HighlightPanel({ projectId, sourceId }: { projectId: string; sourceId: string }) {
   const [detail, setDetail] = useState<HighlightDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [jobs, setJobs] = useState<ClipJob[] | null>(null);
+  const [jobsError, setJobsError] = useState<string | null>(null);
+  const [busyClip, setBusyClip] = useState(false);
+  const [previewId, setPreviewId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -65,6 +80,76 @@ function HighlightPanel({ projectId, sourceId }: { projectId: string; sourceId: 
     }, 2000);
     return () => clearInterval(timer);
   }, [active, load]);
+
+  const loadJobs = useCallback(async () => {
+    try {
+      const list = await api.listClips(projectId, sourceId);
+      setJobs(Array.isArray(list) ? list : []);
+      setJobsError(null);
+    } catch (err) {
+      setJobsError(err instanceof ApiError ? err.message : "Failed to load clips.");
+    }
+  }, [projectId, sourceId]);
+
+  useEffect(() => {
+    void loadJobs();
+  }, [loadJobs]);
+
+  const clipsActive = (jobs ?? []).some((j) => ACTIVE_STATUSES.has(j.status));
+  useEffect(() => {
+    if (!clipsActive) return;
+    const timer = setInterval(() => {
+      void loadJobs();
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [clipsActive, loadJobs]);
+
+  function toggleSelected(candidateId: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(candidateId)) {
+        next.delete(candidateId);
+      } else {
+        next.add(candidateId);
+      }
+      return next;
+    });
+  }
+
+  async function onGenerate() {
+    if (busyClip || selected.size === 0) return;
+    setBusyClip(true);
+    setJobsError(null);
+    try {
+      await api.triggerClips(projectId, sourceId, [...selected]);
+      setSelected(new Set());
+      await loadJobs();
+    } catch (err) {
+      setJobsError(err instanceof ApiError ? err.message : "Failed to start clip generation.");
+      await loadJobs();
+    } finally {
+      setBusyClip(false);
+    }
+  }
+
+  async function onClipAction(job: ClipJob, action: "cancel" | "retry") {
+    if (busyClip) return;
+    setBusyClip(true);
+    setJobsError(null);
+    try {
+      if (action === "cancel") {
+        await api.cancelClip(projectId, sourceId, job.id);
+      } else {
+        await api.retryClip(projectId, sourceId, job.id);
+      }
+      await loadJobs();
+    } catch (err) {
+      setJobsError(err instanceof ApiError ? err.message : `Failed to ${action} clip job.`);
+      await loadJobs();
+    } finally {
+      setBusyClip(false);
+    }
+  }
 
   async function act(fn: () => Promise<HighlightDetail>, fallback: string) {
     if (busy) return;
@@ -185,10 +270,33 @@ function HighlightPanel({ projectId, sourceId }: { projectId: string; sourceId: 
           {detail.candidates.length === 0 && !detail.note && (
             <p className="notice">No highlight candidates above the quality bar.</p>
           )}
+          {detail.candidates.length > 0 && (
+            <div className="job-actions">
+              <button
+                className="btn btn-sm"
+                disabled={busyClip || selected.size === 0}
+                onClick={() => void onGenerate()}
+              >
+                {busyClip
+                  ? "Starting…"
+                  : selected.size > 0
+                    ? `Generate clips (${selected.size})`
+                    : "Generate clips"}
+              </button>
+              <span className="row-meta">Select candidates to render real MP4 clips.</span>
+            </div>
+          )}
           <ol className="highlight-list">
             {detail.candidates.map((cand) => (
               <li key={cand.id} className="highlight-item">
                 <div className="highlight-title-row">
+                  <input
+                    type="checkbox"
+                    className="clip-select"
+                    checked={selected.has(cand.id)}
+                    onChange={() => toggleSelected(cand.id)}
+                    aria-label={`Select highlight: ${cand.title}`}
+                  />
                   <span className="highlight-rank">#{cand.rank}</span>
                   <span className="highlight-title">{cand.title}</span>
                   <span className="highlight-score">{Math.round(cand.score * 100)}%</span>
@@ -215,6 +323,92 @@ function HighlightPanel({ projectId, sourceId }: { projectId: string; sourceId: 
               </li>
             ))}
           </ol>
+
+          {jobsError && <div className="job-error">{jobsError}</div>}
+          {jobs !== null && jobs.length > 0 && (
+            <div className="clip-block">
+              <div className="highlight-head">
+                <span className="meta-label">Clips</span>
+              </div>
+              <ol className="highlight-list">
+                {jobs.map((job) => {
+                  const jobActive = ACTIVE_STATUSES.has(job.status);
+                  const phaseLabel = CLIP_PHASES[job.phase] ?? job.phase;
+                  const mediaUrl = job.media_path ? `${API_BASE}${job.media_path}` : null;
+                  return (
+                    <li key={job.id} className="highlight-item">
+                      <div className="highlight-title-row">
+                        <StatusChip status={job.status} />
+                        <span className="highlight-title">{job.candidate_title}</span>
+                      </div>
+                      <div className="highlight-meta">
+                        {formatClock(job.requested_start)}–{formatClock(job.requested_end)} ·{" "}
+                        {Math.round(job.requested_duration)}s
+                        {jobActive && ` · ${phaseLabel}`}
+                        {job.status === "COMPLETED" && job.output_duration != null && (
+                          <>
+                            {" · actual "}
+                            {formatClock(job.output_duration)}
+                            {job.output_width != null &&
+                              ` · ${job.output_width}×${job.output_height ?? "—"}`}
+                            {job.size_bytes != null && ` · ${formatBytes(job.size_bytes)}`}
+                          </>
+                        )}
+                      </div>
+                      {job.status === "FAILED" && job.error && (
+                        <div className="job-error">{job.error}</div>
+                      )}
+                      <div className="job-actions">
+                        {jobActive && (
+                          <button
+                            className="btn btn-sm"
+                            disabled={busyClip}
+                            onClick={() => void onClipAction(job, "cancel")}
+                          >
+                            Cancel generation
+                          </button>
+                        )}
+                        {(job.status === "FAILED" || job.status === "CANCELLED") && (
+                          <button
+                            className="btn btn-sm"
+                            disabled={busyClip}
+                            onClick={() => void onClipAction(job, "retry")}
+                          >
+                            Retry generation
+                          </button>
+                        )}
+                        {job.status === "COMPLETED" && mediaUrl && (
+                          <>
+                            <button
+                              className="btn btn-sm"
+                              onClick={() =>
+                                setPreviewId((prev) => (prev === job.id ? null : job.id))
+                              }
+                              aria-expanded={previewId === job.id}
+                            >
+                              {previewId === job.id ? "Hide preview" : "Preview"}
+                            </button>
+                            <a className="btn btn-sm" href={mediaUrl} download>
+                              Download
+                            </a>
+                          </>
+                        )}
+                      </div>
+                      {previewId === job.id && job.status === "COMPLETED" && mediaUrl && (
+                        <video
+                          className="clip-video"
+                          controls
+                          preload="metadata"
+                          src={mediaUrl}
+                          aria-label={`Clip preview: ${job.candidate_title}`}
+                        />
+                      )}
+                    </li>
+                  );
+                })}
+              </ol>
+            </div>
+          )}
         </>
       )}
     </div>
