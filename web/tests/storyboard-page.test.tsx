@@ -222,4 +222,158 @@ describe("Storyboard page", () => {
     expect(body).toContain('"asset_id":"asset1"');
     expect(body).not.toContain("image_path");
   });
+
+  it("shows AI-not-configured notice and disables the AI button", async () => {
+    routedFetch([
+      ["/api/ai/status", () => jsonResponse({ enabled: false })],
+      ["/scenes", () => jsonResponse(sceneList())],
+      ["/api/projects/proj1", () => jsonResponse(project)],
+    ]);
+    render(<StoryboardPage />);
+    expect(
+      await screen.findByText("AI assistance is not configured on this server."),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Draft with AI" })).toBeDisabled();
+    // Deterministic import remains available.
+    expect(screen.getByRole("button", { name: "Import from script" })).toBeEnabled();
+  });
+
+  it("previews an AI draft, edits it and applies append", async () => {
+    const proposal = {
+      scenes: [
+        { title: "AI Opening", subtitle: "AI narration one.", duration_seconds: 5, seed: 31 },
+        { title: "AI Second", subtitle: "AI narration two.", duration_seconds: 7, seed: 32 },
+      ],
+      total_duration_seconds: 12,
+      model: "fake-1",
+    };
+    const fetchMock = routedFetch([
+      ["/api/ai/status", () => jsonResponse({ enabled: true })],
+      ["/storyboard/assist", () => jsonResponse(proposal)],
+      ["/scenes/import/ai/apply", () => jsonResponse(sceneList())],
+      ["/scenes", () => jsonResponse(sceneList())],
+      ["/api/projects/proj1", () => jsonResponse(project)],
+    ]);
+    const user = userEvent.setup();
+    render(<StoryboardPage />);
+    await screen.findByRole("button", { name: /Opening/ });
+    expect(screen.getByText(/Sends your script text to the configured AI provider/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Draft with AI" }));
+    expect(await screen.findByDisplayValue("AI Opening")).toBeInTheDocument();
+
+    const subtitle = screen.getByLabelText("Subtitle for proposed scene 1");
+    await user.clear(subtitle);
+    await user.type(subtitle, "Edited narration.");
+    await user.click(screen.getByRole("button", { name: "Apply append AI draft" }));
+
+    expect(await screen.findByText(/AI storyboard applied \(append\)/)).toBeInTheDocument();
+    const apply = fetchMock.mock.calls.find(([url]) => String(url).includes("/import/ai/apply"));
+    expect(apply).toBeTruthy();
+    const body = String((apply?.[1] as RequestInit).body);
+    expect(body).toContain('"mode":"append"');
+    expect(body).toContain("Edited narration.");
+  });
+
+  it("discard leaves the storyboard unchanged", async () => {
+    routedFetch([
+      ["/api/ai/status", () => jsonResponse({ enabled: true })],
+      [
+        "/storyboard/assist",
+        () => jsonResponse({ scenes: [{ title: "X", subtitle: "Y.", duration_seconds: 4, seed: 1 }], total_duration_seconds: 4, model: "fake-1" }),
+      ],
+      ["/scenes", () => jsonResponse(sceneList())],
+      ["/api/projects/proj1", () => jsonResponse(project)],
+    ]);
+    const user = userEvent.setup();
+    render(<StoryboardPage />);
+    await screen.findByRole("button", { name: /Opening/ });
+    await user.click(screen.getByRole("button", { name: "Draft with AI" }));
+    await screen.findByDisplayValue("X");
+    await user.click(screen.getByRole("button", { name: "Discard" }));
+    expect(screen.queryByDisplayValue("X")).not.toBeInTheDocument();
+    expect(screen.getByText(/2 scenes · 24s total/)).toBeInTheDocument();
+  });
+
+  it("requires confirmation before replacing with an AI draft", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const fetchMock = routedFetch([
+      ["/api/ai/status", () => jsonResponse({ enabled: true })],
+      [
+        "/storyboard/assist",
+        () => jsonResponse({ scenes: [{ title: "X", subtitle: "Y.", duration_seconds: 4, seed: 1 }], total_duration_seconds: 4, model: "fake-1" }),
+      ],
+      ["/scenes/import/ai/apply", () => jsonResponse(sceneList())],
+      ["/scenes", () => jsonResponse(sceneList())],
+      ["/api/projects/proj1", () => jsonResponse(project)],
+    ]);
+    const user = userEvent.setup();
+    render(<StoryboardPage />);
+    await screen.findByRole("button", { name: /Opening/ });
+    await user.selectOptions(screen.getByLabelText("Import mode"), "replace");
+    await user.click(screen.getByRole("button", { name: "Draft with AI" }));
+    await screen.findByDisplayValue("X");
+    const apply = screen.getByRole("button", { name: "Apply replace AI draft" });
+    await user.click(apply);
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url).includes("/import/ai/apply")),
+    ).toBe(false);
+
+    confirm.mockReturnValue(true);
+    await user.click(apply);
+    expect(await screen.findByText(/AI storyboard applied \(replace\)/)).toBeInTheDocument();
+    confirm.mockRestore();
+  });
+
+  it("shows a provider failure without touching the storyboard", async () => {
+    routedFetch([
+      ["/api/ai/status", () => jsonResponse({ enabled: true })],
+      ["/storyboard/assist", () => jsonResponse({ detail: "AI provider timed out. Please try again." }, 504)],
+      ["/scenes", () => jsonResponse(sceneList())],
+      ["/api/projects/proj1", () => jsonResponse(project)],
+    ]);
+    const user = userEvent.setup();
+    render(<StoryboardPage />);
+    await screen.findByRole("button", { name: /Opening/ });
+    await user.click(screen.getByRole("button", { name: "Draft with AI" }));
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts.some((el) => el.textContent?.includes("timed out"))).toBe(true);
+    expect(screen.getByText(/2 scenes · 24s total/)).toBeInTheDocument();
+  });
+
+  it("shows a conflict message and preserves the edit when a save is stale", async () => {
+    const seenHeaders: Array<Record<string, string> | undefined> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url.includes("/scenes/scene_01") && method === "PATCH") {
+          seenHeaders.push(init?.headers as Record<string, string> | undefined);
+          return jsonResponse(
+            { detail: "Storyboard changed since it was loaded. Refresh the storyboard and try again." },
+            409,
+          );
+        }
+        if (url.includes("/api/ai/status")) return jsonResponse({ enabled: false });
+        if (url.includes("/scenes")) return jsonResponse({ ...sceneList(), document_revision: "rev-1" });
+        if (url.includes("/api/projects/proj1")) return jsonResponse(project);
+        throw new Error(`Unexpected fetch ${method} ${url}`);
+      }),
+    );
+    const user = userEvent.setup();
+    render(<StoryboardPage />);
+    const subtitle = await screen.findByLabelText("Subtitle / narration");
+    await user.clear(subtitle);
+    await user.type(subtitle, "My unsaved edit");
+    await user.click(screen.getByRole("button", { name: "Save scene" }));
+
+    const alerts = await screen.findAllByRole("alert");
+    expect(
+      alerts.some((el) => el.textContent?.includes("Storyboard changed since you loaded it")),
+    ).toBe(true);
+    expect(seenHeaders[0]?.["X-Storyboard-Revision"]).toBe("rev-1");
+    // The unsaved editor content is still there for the user to retry with.
+    expect(screen.getByLabelText("Subtitle / narration")).toHaveValue("My unsaved edit");
+  });
 });

@@ -9,6 +9,8 @@ import type {
   SceneList,
   Script,
   ScriptAssistResponse,
+  StoryboardAssistResponse,
+  StoryboardSceneProposal,
 } from "./types";
 
 export const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
@@ -69,6 +71,10 @@ async function sendNoContent(path: string, init?: RequestInit): Promise<void> {
   }
 }
 
+function revisionHeaders(revision?: string): Record<string, string> | undefined {
+  return revision ? { "X-Storyboard-Revision": revision } : undefined;
+}
+
 export const api = {
   listProjects: (status: ProjectStatus | "ALL" = "ACTIVE") =>
     request<Project[]>(`/api/projects?status=${status}`),
@@ -99,32 +105,59 @@ export const api = {
     }),
 
   listScenes: (projectId: string) => request<SceneList>(`/api/projects/${projectId}/scenes`),
-  addScene: (projectId: string, payload: Record<string, unknown>) =>
+  addScene: (projectId: string, payload: Record<string, unknown>, revision?: string) =>
     request<SceneList>(`/api/projects/${projectId}/scenes`, {
       method: "POST",
       body: JSON.stringify(payload),
+      headers: revisionHeaders(revision),
     }),
-  updateScene: (projectId: string, sceneId: string, payload: Record<string, unknown>) =>
+  updateScene: (
+    projectId: string,
+    sceneId: string,
+    payload: Record<string, unknown>,
+    revision?: string,
+  ) =>
     request<SceneList>(`/api/projects/${projectId}/scenes/${sceneId}`, {
       method: "PATCH",
       body: JSON.stringify(payload),
+      headers: revisionHeaders(revision),
     }),
-  deleteScene: (projectId: string, sceneId: string) =>
-    request<SceneList>(`/api/projects/${projectId}/scenes/${sceneId}`, { method: "DELETE" }),
-  reorderScenes: (projectId: string, order: string[]) =>
+  deleteScene: (projectId: string, sceneId: string, revision?: string) =>
+    request<SceneList>(`/api/projects/${projectId}/scenes/${sceneId}`, {
+      method: "DELETE",
+      headers: revisionHeaders(revision),
+    }),
+  reorderScenes: (projectId: string, order: string[], revision?: string) =>
     request<SceneList>(`/api/projects/${projectId}/scenes/reorder`, {
       method: "POST",
       body: JSON.stringify({ order }),
+      headers: revisionHeaders(revision),
     }),
   previewImport: (projectId: string, mode: string) =>
     request<SceneImportPreview>(`/api/projects/${projectId}/scenes/import/preview`, {
       method: "POST",
       body: JSON.stringify({ mode }),
     }),
-  applyImport: (projectId: string, mode: string) =>
+  assistStoryboard: (projectId: string) =>
+    request<StoryboardAssistResponse>(`/api/projects/${projectId}/storyboard/assist`, {
+      method: "POST",
+    }),
+  applyAiStoryboard: (
+    projectId: string,
+    mode: string,
+    scenes: StoryboardSceneProposal[],
+    revision?: string,
+  ) =>
+    request<SceneList>(`/api/projects/${projectId}/scenes/import/ai/apply`, {
+      method: "POST",
+      body: JSON.stringify({ mode, scenes }),
+      headers: revisionHeaders(revision),
+    }),
+  applyImport: (projectId: string, mode: string, revision?: string) =>
     request<SceneList>(`/api/projects/${projectId}/scenes/import`, {
       method: "POST",
       body: JSON.stringify({ mode }),
+      headers: revisionHeaders(revision),
     }),
 
   uploadAsset: (projectId: string, file: File) => {

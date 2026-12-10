@@ -13,6 +13,7 @@ from ..services.preflight_service import run_preflight
 from ..services.render_service import validate_document
 from ..services.storyboard_service import StoryboardService
 from .projects import project_out
+from .scenes import check_expected_revision, save_document_cas
 
 router = APIRouter(prefix="/api", tags=["production"])
 
@@ -33,8 +34,10 @@ def get_preflight(project_id: str, request: Request, session: Session = Depends(
 
 
 @router.patch("/projects/{project_id}/short", response_model=ProjectOut)
-def update_short(project_id: str, payload: ShortUpdate, session: Session = Depends(get_session)):
+def update_short(project_id: str, payload: ShortUpdate, request: Request, session: Session = Depends(get_session)):
     project = _get_project(session, project_id)
+    check_expected_revision(request, project)
+    expected_json = project.document_json
     service = StoryboardService(json.loads(project.document_json))
     try:
         service.update_short(
@@ -50,7 +53,7 @@ def update_short(project_id: str, payload: ShortUpdate, session: Session = Depen
     except Exception as exc:  # noqa: BLE001 - surface validation failures as 422
         raise HTTPException(status_code=422, detail=f"Invalid storyboard: {exc}") from exc
 
-    project.document_json = json.dumps(document)
+    save_document_cas(session, project.id, expected_json, document)
     session.commit()
     session.refresh(project)
     return project_out(project)

@@ -1,14 +1,16 @@
 """Scene management endpoints over the Stage 0 storyboard document."""
 
+import hashlib
 import json
 from pathlib import Path
 
 from e2mc.errors import DocumentError
 from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy import update as sa_update
 from sqlalchemy.orm import Session
 
-from ..deps import get_session
-from ..models import Asset, Project
+from ..deps import get_ai_provider, get_session
+from ..models import Asset, Project, utcnow
 from ..schemas import (
     SceneCreate,
     SceneImportPreview,
@@ -17,7 +19,11 @@ from ..schemas import (
     SceneOut,
     SceneReorder,
     SceneUpdate,
+    StoryboardAiApplyRequest,
+    StoryboardAssistResponse,
+    StoryboardSceneProposal,
 )
+from ..services import ai_service
 from ..services.render_service import validate_document
 from ..services.storyboard_service import StoryboardService, propose_scenes_from_script
 
@@ -35,7 +41,7 @@ def _document(project: Project) -> dict:
     return json.loads(project.document_json)
 
 
-def _scene_list(document: dict) -> SceneListOut:
+def _scene_list(document: dict, document_json: str) -> SceneListOut:
     scenes = []
     start = 0.0
     for raw in document["scenes"]:
@@ -54,37 +60,90 @@ def _scene_list(document: dict) -> SceneListOut:
         scenes=scenes,
         total_duration_seconds=round(start, 3),
         short_source_scene_id=document["short"]["source_scene_id"],
+        document_revision=document_revision(document_json),
     )
 
 
-def _save_document(session: Session, project: Project, document: dict) -> None:
+STORYBOARD_CONFLICT_DETAIL = (
+    "Storyboard changed since it was loaded. Refresh the storyboard and try again."
+)
+REVISION_HEADER = "x-storyboard-revision"
+
+
+def document_revision(document_json: str) -> str:
+    """Content hash identifying one exact stored storyboard revision."""
+    return hashlib.sha256(document_json.encode("utf-8")).hexdigest()
+
+
+def check_expected_revision(request, project: Project) -> None:
+    """Fail fast with 409 when the client based its mutation on a stale
+    revision (header absent = legacy/direct API callers keep CAS-only
+    in-flight protection via save_document_cas)."""
+    expected = request.headers.get(REVISION_HEADER) if request is not None else None
+    if expected and expected != document_revision(project.document_json):
+        raise HTTPException(status_code=409, detail=STORYBOARD_CONFLICT_DETAIL)
+
+
+def save_document_cas(
+    session: Session,
+    project_id: str,
+    expected_json: str,
+    new_document: dict,
+    extra_values: dict | None = None,
+) -> None:
+    """Atomically replace the storyboard only if it is unchanged since load.
+
+    Optimistic concurrency: the UPDATE matches only the exact document
+    revision the caller based its mutation on. Zero matched rows means a
+    concurrent mutation landed first — a controlled 409, never a silent
+    last-write-wins overwrite. Callers validate before invoking this.
+    """
+    values = {"document_json": json.dumps(new_document), "updated_at": utcnow()}
+    if extra_values:
+        values.update(extra_values)
+    result = session.execute(
+        sa_update(Project)
+        .where(Project.id == project_id, Project.document_json == expected_json)
+        .values(values)
+    )
+    if result.rowcount != 1:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=STORYBOARD_CONFLICT_DETAIL)
+
+
+def _save_document(
+    session: Session, project: Project, document: dict, expected_json: str
+) -> None:
     try:
         validate_document(document)
     except Exception as exc:  # noqa: BLE001 - surface validation failures as 422
         raise HTTPException(status_code=422, detail=f"Invalid storyboard: {exc}") from exc
-    project.document_json = json.dumps(document)
+    save_document_cas(session, project.id, expected_json, document)
     session.commit()
     session.refresh(project)
 
 
-def _mutate(session: Session, project: Project, operation) -> SceneListOut:
+def _mutate(session: Session, project: Project, operation, request=None) -> SceneListOut:
+    check_expected_revision(request, project)
+    expected_json = project.document_json
     service = StoryboardService(_document(project))
     try:
         operation(service)
     except DocumentError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     document = service.normalize()
-    _save_document(session, project, document)
-    return _scene_list(document)
+    _save_document(session, project, document, expected_json)
+    return _scene_list(document, project.document_json)
 
 
 @router.get("/projects/{project_id}/scenes", response_model=SceneListOut)
 def list_scenes(project_id: str, session: Session = Depends(get_session)):
-    return _scene_list(_document(_get_project(session, project_id)))
+    project = _get_project(session, project_id)
+    return _scene_list(_document(project), project.document_json)
 
 
 @router.post("/projects/{project_id}/scenes", response_model=SceneListOut, status_code=201)
-def add_scene(project_id: str, payload: SceneCreate, session: Session = Depends(get_session)):
+def add_scene(project_id: str, payload: SceneCreate, request: Request, session: Session = Depends(get_session)):
     project = _get_project(session, project_id)
     return _mutate(
         session,
@@ -95,13 +154,14 @@ def add_scene(project_id: str, payload: SceneCreate, session: Session = Depends(
             duration_seconds=payload.duration_seconds,
             seed=payload.seed,
         ),
+        request=request,
     )
 
 
 @router.post("/projects/{project_id}/scenes/reorder", response_model=SceneListOut)
-def reorder_scenes(project_id: str, payload: SceneReorder, session: Session = Depends(get_session)):
+def reorder_scenes(project_id: str, payload: SceneReorder, request: Request, session: Session = Depends(get_session)):
     project = _get_project(session, project_id)
-    return _mutate(session, project, lambda service: service.reorder(payload.order))
+    return _mutate(session, project, lambda service: service.reorder(payload.order), request=request)
 
 
 @router.post("/projects/{project_id}/scenes/import/preview", response_model=SceneImportPreview)
@@ -127,7 +187,7 @@ def preview_import(project_id: str, payload: SceneImportRequest, session: Sessio
 
 
 @router.post("/projects/{project_id}/scenes/import", response_model=SceneListOut)
-def apply_import(project_id: str, payload: SceneImportRequest, session: Session = Depends(get_session)):
+def apply_import(project_id: str, payload: SceneImportRequest, request: Request, session: Session = Depends(get_session)):
     project = _get_project(session, project_id)
     document = _document(project)
     proposed = _propose(project, document)
@@ -138,7 +198,80 @@ def apply_import(project_id: str, payload: SceneImportRequest, session: Session 
         else:
             service.scenes.extend(proposed)
 
-    return _mutate(session, project, operation)
+    return _mutate(session, project, operation, request=request)
+
+
+@router.post(
+    "/projects/{project_id}/storyboard/assist", response_model=StoryboardAssistResponse
+)
+def assist_storyboard(
+    project_id: str,
+    session: Session = Depends(get_session),
+    provider=Depends(get_ai_provider),
+):
+    """Generate an AI storyboard proposal from the saved script (no writes)."""
+    project = _get_project(session, project_id)
+    if provider is None:
+        raise HTTPException(status_code=503, detail="AI assistance is not configured.")
+    if project.script is None or not project.script.content.strip():
+        raise HTTPException(
+            status_code=409, detail="Write a script before drafting a storyboard."
+        )
+    if len(project.script.content) > ai_service.MAX_STORYBOARD_SCRIPT_CHARS:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Script is too long for AI drafting "
+                f"(max {ai_service.MAX_STORYBOARD_SCRIPT_CHARS} characters)."
+            ),
+        )
+    document = _document(project)
+    try:
+        scenes, _prompt_version = ai_service.storyboard_draft(
+            provider,
+            project_id=project.id,
+            project_title=project.name,
+            project_description=project.description,
+            script_content=project.script.content,
+        )
+    except ai_service.AiTimeout as exc:
+        raise HTTPException(status_code=504, detail="AI provider timed out. Please try again.") from exc
+    except ai_service.AiBadResponse as exc:
+        raise HTTPException(
+            status_code=502, detail="AI provider returned an unusable response."
+        ) from exc
+    except ai_service.AiProviderError as exc:
+        raise HTTPException(status_code=502, detail="AI provider request failed.") from exc
+    return StoryboardAssistResponse(
+        scenes=[StoryboardSceneProposal(**scene) for scene in scenes],
+        total_duration_seconds=round(sum(s["duration_seconds"] for s in scenes), 3),
+        model=provider.model,
+    )
+
+
+@router.post("/projects/{project_id}/scenes/import/ai/apply", response_model=SceneListOut)
+def apply_ai_storyboard(
+    project_id: str,
+    payload: StoryboardAiApplyRequest,
+    request: Request,
+    session: Session = Depends(get_session),
+):
+    """Persist a reviewed AI proposal. Every client field is re-validated and
+    scene objects are reconstructed server-side (ids, generated images)."""
+    project = _get_project(session, project_id)
+
+    def operation(service: StoryboardService) -> None:
+        if payload.mode == "replace":
+            service.document["scenes"] = []
+        for index, scene in enumerate(payload.scenes, start=1):
+            service.add_scene(
+                title=scene.title.strip() or f"Scene {index}",
+                subtitle=scene.subtitle,
+                duration_seconds=scene.duration_seconds,
+                seed=scene.seed,
+            )
+
+    return _mutate(session, project, operation, request=request)
 
 
 @router.patch("/projects/{project_id}/scenes/{scene_id}", response_model=SceneListOut)
@@ -193,13 +326,14 @@ def update_scene(
             seed=payload.seed,
             image_path=image_path,
         ),
+        request=request,
     )
 
 
 @router.delete("/projects/{project_id}/scenes/{scene_id}", response_model=SceneListOut)
-def delete_scene(project_id: str, scene_id: str, session: Session = Depends(get_session)):
+def delete_scene(project_id: str, scene_id: str, request: Request, session: Session = Depends(get_session)):
     project = _get_project(session, project_id)
-    return _mutate(session, project, lambda service: service.delete_scene(scene_id))
+    return _mutate(session, project, lambda service: service.delete_scene(scene_id), request=request)
 
 
 def _propose(project: Project, document: dict) -> list:

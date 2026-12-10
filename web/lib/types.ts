@@ -100,6 +100,19 @@ export interface ScriptAssistResponse {
   model: string;
 }
 
+export interface StoryboardAssistResponse {
+  scenes: StoryboardSceneProposal[];
+  total_duration_seconds: number;
+  model: string;
+}
+
+export interface StoryboardSceneProposal {
+  title: string;
+  subtitle: string;
+  duration_seconds: number;
+  seed: number;
+}
+
 export interface SceneInfo {
   id: string;
   title: string | null;
@@ -113,6 +126,7 @@ export interface SceneList {
   scenes: SceneInfo[];
   total_duration_seconds: number;
   short_source_scene_id: string;
+  document_revision?: string;
 }
 
 export interface SceneImportPreview {

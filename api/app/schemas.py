@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, field_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
 
 
 def _utc_iso(value: datetime | None) -> str | None:
@@ -147,6 +147,45 @@ class AiStatusOut(BaseModel):
     enabled: bool
 
 
+class StoryboardSceneProposal(BaseModel):
+    """One AI-proposed scene. Extra fields (ids, image paths) are forbidden:
+    the apply endpoint treats every client field as untrusted input."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(default="", max_length=200)
+    subtitle: str = Field(min_length=1, max_length=5000)
+    duration_seconds: float = Field(gt=0, le=3600, allow_inf_nan=False)
+    seed: int = 200
+
+    @field_validator("seed", "duration_seconds", mode="before")
+    @classmethod
+    def _reject_bool(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("Boolean values are not valid numbers here.")
+        return value
+
+    @field_validator("subtitle", mode="after")
+    @classmethod
+    def _subtitle_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("subtitle must not be blank")
+        return value.strip()
+
+
+class StoryboardAssistResponse(BaseModel):
+    scenes: list[StoryboardSceneProposal]
+    total_duration_seconds: float
+    model: str
+
+
+class StoryboardAiApplyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["append", "replace"]
+    scenes: list[StoryboardSceneProposal] = Field(min_length=1, max_length=100)
+
+
 class SceneOut(BaseModel):
     id: str
     title: Optional[str] = None
@@ -160,6 +199,7 @@ class SceneListOut(BaseModel):
     scenes: list[SceneOut]
     total_duration_seconds: float
     short_source_scene_id: str
+    document_revision: str = ""
 
 
 class SceneCreate(BaseModel):

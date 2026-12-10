@@ -2,7 +2,7 @@
 
 import json
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
 from ..config import BASE_DIR
@@ -10,6 +10,7 @@ from ..deps import get_session
 from ..models import Job, Project
 from ..schemas import ProjectCreate, ProjectOut, ProjectUpdate
 from ..services.render_service import validate_document
+from .scenes import check_expected_revision, save_document_cas
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -79,8 +80,11 @@ def get_project(project_id: str, session: Session = Depends(get_session)):
 
 
 @router.patch("/{project_id}", response_model=ProjectOut)
-def update_project(project_id: str, payload: ProjectUpdate, session: Session = Depends(get_session)):
+def update_project(project_id: str, payload: ProjectUpdate, request: Request, session: Session = Depends(get_session)):
     project = _get_project(session, project_id)
+    expected_json = project.document_json
+    if payload.document is not None:
+        check_expected_revision(request, project)
 
     if payload.name is not None:
         name = payload.name.strip()
@@ -98,7 +102,20 @@ def update_project(project_id: str, payload: ProjectUpdate, session: Session = D
             validate_document(payload.document)
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=422, detail=f"Invalid storyboard document: {exc}") from exc
-        project.document_json = json.dumps(payload.document)
+        save_document_cas(
+            session,
+            project.id,
+            expected_json,
+            payload.document,
+            extra_values={
+                "name": project.name,
+                "description": project.description,
+                "status": project.status,
+            },
+        )
+        session.commit()
+        session.refresh(project)
+        return project_out(project)
 
     session.commit()
     session.refresh(project)

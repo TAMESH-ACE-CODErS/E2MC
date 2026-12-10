@@ -93,6 +93,7 @@ def script_assist(
             mode=payload.mode,
             brief=(payload.brief or "").strip(),
             content=(payload.content or "").strip(),
+            fallback_title=project.script.title if project.script else "",
         )
     except ai_service.AiTimeout as exc:
         raise HTTPException(status_code=504, detail="AI provider timed out. Please try again.") from exc

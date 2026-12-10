@@ -306,3 +306,284 @@ def test_assist_malformed_provider_output_502(client, project):
         json={"mode": "generate", "brief": "x"},
     )
     assert resp.status_code == 502
+
+
+# ---------------- Stage 5.3: streaming cap + P3 fixes ----------------
+
+
+class _TrackingStream(httpx.SyncByteStream):
+    def __init__(self, chunks):
+        self._chunks = chunks
+        self.closed = False
+
+    def __iter__(self):
+        yield from self._chunks
+
+    def close(self):
+        self.closed = True
+
+
+def test_provider_streaming_byte_cap_rejects_oversized():
+    stream = _TrackingStream([b"x" * 65536] * 20)  # ~1.25 MiB of chunks
+
+    def handler(request):
+        return httpx.Response(200, stream=stream)
+
+    provider = ai_service.OpenAICompatibleProvider(
+        base_url="https://api.example.test/v1",
+        api_key="k",
+        model="m",
+        timeout_seconds=5,
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(ai_service.AiBadResponse):
+        provider.complete(system="s", user="u")
+    assert stream.closed is True
+
+
+def test_provider_stream_closed_on_success():
+    payload = json.dumps(
+        {"choices": [{"message": {"content": "hello"}}], "usage": {"total_tokens": 3}}
+    ).encode()
+    stream = _TrackingStream([payload])
+
+    def handler(request):
+        return httpx.Response(200, stream=stream)
+
+    provider = ai_service.OpenAICompatibleProvider(
+        base_url="https://api.example.test/v1",
+        api_key="k",
+        model="m",
+        timeout_seconds=5,
+        transport=httpx.MockTransport(handler),
+    )
+    text, tokens = provider.complete(system="s", user="u")
+    assert text == "hello"
+    assert tokens == 3
+    assert stream.closed is True
+
+
+def test_provider_bool_token_usage_ignored():
+    def handler(request):
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "hi"}}],
+                "usage": {"total_tokens": True},
+            },
+        )
+
+    provider = ai_service.OpenAICompatibleProvider(
+        base_url="https://api.example.test/v1",
+        api_key="k",
+        model="m",
+        timeout_seconds=5,
+        transport=httpx.MockTransport(handler),
+    )
+    _text, tokens = provider.complete(system="s", user="u")
+    assert tokens is None
+
+
+def test_plain_text_fallback_uses_script_title(client, project):
+    _enable(client, FakeProvider(text="Plain narration only."))
+    client.put(
+        f"/api/projects/{project['id']}/script",
+        json={"title": "My Script Title", "content": "Old.", "status": "DRAFT"},
+    )
+    resp = client.post(
+        f"/api/projects/{project['id']}/script/assist",
+        json={"mode": "rewrite", "brief": "shorter", "content": "Old."},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["title"] == "My Script Title"
+
+
+# ---------------- Stage 5.3: storyboard drafting ----------------
+
+
+def _storyboard_json(scenes):
+    return json.dumps({"scenes": scenes})
+
+
+def _valid_scene(**overrides):
+    scene = {"title": "Opening", "subtitle": "The moon rises.", "duration_seconds": 6, "seed": 42}
+    scene.update(overrides)
+    return scene
+
+
+def test_parse_storyboard_proposal_valid_and_fallbacks():
+    text = _storyboard_json(
+        [
+            _valid_scene(),
+            {"subtitle": "Second scene.", "duration_seconds": 3.5},
+        ]
+    )
+    scenes = ai_service.parse_storyboard_proposal(text)
+    assert scenes[0] == {
+        "title": "Opening",
+        "subtitle": "The moon rises.",
+        "duration_seconds": 6.0,
+        "seed": 42,
+    }
+    assert scenes[1]["title"] == "Scene 2"
+    assert scenes[1]["seed"] == 202
+
+
+@pytest.mark.parametrize(
+    "scenes",
+    [
+        [],
+        [_valid_scene(subtitle="")],
+        [_valid_scene(subtitle="x" * 5001)],
+        [_valid_scene(title="x" * 201)],
+        [_valid_scene(duration_seconds=0)],
+        [_valid_scene(duration_seconds=-1)],
+        [_valid_scene(duration_seconds=3601)],
+        [_valid_scene(duration_seconds=True)],
+        [_valid_scene(seed=True)],
+        [_valid_scene(seed="42")],
+        [{"title": "No subtitle", "duration_seconds": 5, "seed": 1}],
+        ["not-a-dict"],
+    ],
+)
+def test_parse_storyboard_proposal_rejects_invalid(scenes):
+    with pytest.raises(ai_service.AiBadResponse):
+        ai_service.parse_storyboard_proposal(_storyboard_json(scenes))
+
+
+def test_parse_storyboard_proposal_rejects_over_100_and_nan():
+    many = [_valid_scene() for _ in range(101)]
+    with pytest.raises(ai_service.AiBadResponse):
+        ai_service.parse_storyboard_proposal(_storyboard_json(many))
+    with pytest.raises(ai_service.AiBadResponse):
+        ai_service.parse_storyboard_proposal(
+            '{"scenes": [{"subtitle": "x", "duration_seconds": NaN}]}'
+        )
+    with pytest.raises(ai_service.AiBadResponse):
+        ai_service.parse_storyboard_proposal("not json at all")
+
+
+def _save_script(client, project_id, content="# Opening\nThe moon rises over the ridge."):
+    resp = client.put(
+        f"/api/projects/{project_id}/script",
+        json={"title": "Doc", "content": content, "status": "DRAFT"},
+    )
+    assert resp.status_code == 200
+
+
+def _scene_count(client, project_id):
+    return len(client.get(f"/api/projects/{project_id}/scenes").json()["scenes"])
+
+
+def test_storyboard_assist_success_no_writes(client, project):
+    _save_script(client, project["id"])
+    _enable(
+        client,
+        FakeProvider(text=_storyboard_json([_valid_scene(), _valid_scene(title="Second", seed=7)])),
+    )
+    before = _scene_count(client, project["id"])
+    resp = client.post(f"/api/projects/{project['id']}/storyboard/assist")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["model"] == "fake-1"
+    assert data["total_duration_seconds"] == 12.0
+    assert [s["title"] for s in data["scenes"]] == ["Opening", "Second"]
+    assert _scene_count(client, project["id"]) == before
+
+
+def test_storyboard_assist_missing_script_409(client, project):
+    _enable(client, FakeProvider())
+    resp = client.post(f"/api/projects/{project['id']}/storyboard/assist")
+    assert resp.status_code == 409
+
+
+def test_storyboard_assist_disabled_503_and_oversize_script_422(client, project):
+    resp = client.post(f"/api/projects/{project['id']}/storyboard/assist")
+    assert resp.status_code == 503
+    _save_script(client, project["id"], content="x" * 60_001)
+    _enable(client, FakeProvider())
+    resp = client.post(f"/api/projects/{project['id']}/storyboard/assist")
+    assert resp.status_code == 422
+
+
+def test_storyboard_apply_append_and_replace(client, project):
+    pid = project["id"]
+    scenes = [
+        {"title": "New One", "subtitle": "First new.", "duration_seconds": 5, "seed": 11},
+        {"title": "New Two", "subtitle": "Second new.", "duration_seconds": 7, "seed": 12},
+    ]
+    before = _scene_count(client, pid)
+    resp = client.post(
+        f"/api/projects/{pid}/scenes/import/ai/apply",
+        json={"mode": "append", "scenes": scenes},
+    )
+    assert resp.status_code == 200
+    assert _scene_count(client, pid) == before + 2
+    added = resp.json()["scenes"][-2:]
+    assert [s["title"] for s in added] == ["New One", "New Two"]
+    assert all(s["image"]["type"] == "generated" for s in added)
+    assert len({s["id"] for s in resp.json()["scenes"]}) == before + 2
+
+    resp = client.post(
+        f"/api/projects/{pid}/scenes/import/ai/apply",
+        json={"mode": "replace", "scenes": scenes[:1]},
+    )
+    assert resp.status_code == 200
+    assert _scene_count(client, pid) == 1
+    only = resp.json()["scenes"][0]
+    assert only["title"] == "New One"
+    assert only["image"] == {"type": "generated", "width": 1920, "height": 1080, "seed": 11}
+
+
+@pytest.mark.parametrize(
+    "scenes",
+    [
+        [{"title": "T", "subtitle": "S.", "duration_seconds": 5, "seed": 1, "id": "pwned"}],
+        [
+            {
+                "title": "T",
+                "subtitle": "S.",
+                "duration_seconds": 5,
+                "seed": 1,
+                "image": {"type": "local", "path": "C:/evil.png"},
+            }
+        ],
+        [{"title": "T", "subtitle": "S.", "duration_seconds": True, "seed": 1}],
+        [{"title": "T", "subtitle": "S.", "duration_seconds": 5, "seed": True}],
+        [{"title": "T", "subtitle": "S.", "duration_seconds": 0, "seed": 1}],
+        [{"title": "T", "subtitle": "S.", "duration_seconds": 3601, "seed": 1}],
+        [{"title": "T", "subtitle": "", "duration_seconds": 5, "seed": 1}],
+    ],
+)
+def test_storyboard_apply_rejects_untrusted_fields(client, project, scenes):
+    pid = project["id"]
+    before = client.get(f"/api/projects/{pid}").json()["document"]
+    resp = client.post(
+        f"/api/projects/{pid}/scenes/import/ai/apply",
+        json={"mode": "append", "scenes": scenes},
+    )
+    assert resp.status_code == 422
+    assert client.get(f"/api/projects/{pid}").json()["document"] == before
+
+
+def test_storyboard_apply_atomic_on_invalid_late_scene(client, project):
+    pid = project["id"]
+    before = client.get(f"/api/projects/{pid}").json()["document"]
+    scenes = [
+        {"title": "Good", "subtitle": "Fine.", "duration_seconds": 5, "seed": 1},
+        {"title": "Bad", "subtitle": "x" * 5001, "duration_seconds": 5, "seed": 2},
+    ]
+    resp = client.post(
+        f"/api/projects/{pid}/scenes/import/ai/apply",
+        json={"mode": "replace", "scenes": scenes},
+    )
+    assert resp.status_code == 422
+    assert client.get(f"/api/projects/{pid}").json()["document"] == before
+
+
+def test_storyboard_apply_unknown_project_404(client):
+    resp = client.post(
+        "/api/projects/nope/scenes/import/ai/apply",
+        json={"mode": "append", "scenes": [{"subtitle": "S.", "duration_seconds": 5, "seed": 1}]},
+    )
+    assert resp.status_code == 404

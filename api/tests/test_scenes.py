@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 
 def _single_scene_document():
     return {
@@ -246,3 +248,206 @@ def test_duration_boundary_and_coercion_contract(client, project):
     resp = client.patch(f"/api/projects/{project['id']}/short", json={"duration_seconds": True})
     assert resp.status_code == 200
     assert resp.json()["document"]["short"]["duration_seconds"] == 1.0
+
+
+# ---------------- Stage 5.3B: storyboard optimistic concurrency ----------------
+
+
+def _run_parallel(fns):
+    import threading
+
+    barrier = threading.Barrier(len(fns))
+    results = []
+
+    def run(fn):
+        barrier.wait()
+        results.append(fn())
+
+    threads = [threading.Thread(target=run, args=(fn,)) for fn in fns]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    return results
+
+
+def test_parallel_ai_appends_exactly_one_wins(client, project):
+    pid = project["id"]
+    before = len(client.get(f"/api/projects/{pid}/scenes").json()["scenes"])
+
+    def make(i):
+        def call():
+            return client.post(
+                f"/api/projects/{pid}/scenes/import/ai/apply",
+                json={
+                    "mode": "append",
+                    "scenes": [
+                        {"title": f"Conc{i}", "subtitle": "S.", "duration_seconds": 5, "seed": i}
+                    ],
+                },
+            ).status_code
+
+        return call
+
+    statuses = _run_parallel([make(i) for i in range(4)])
+    # Threads may serialize (each re-reading the newest revision) or truly
+    # collide — either way every 200 must survive and non-200s must be 409.
+    assert set(statuses) <= {200, 409}
+    wins = statuses.count(200)
+    assert wins >= 1
+    scenes = client.get(f"/api/projects/{pid}/scenes").json()["scenes"]
+    assert len(scenes) == before + wins
+    winners = [s["title"] for s in scenes if str(s.get("title") or "").startswith("Conc")]
+    assert len(winners) == wins
+
+
+def test_parallel_append_vs_replace_one_wins_no_corruption(client, project):
+    pid = project["id"]
+    before = len(client.get(f"/api/projects/{pid}/scenes").json()["scenes"])
+
+    def append():
+        return client.post(
+            f"/api/projects/{pid}/scenes/import/ai/apply",
+            json={
+                "mode": "append",
+                "scenes": [{"title": "Appended", "subtitle": "S.", "duration_seconds": 5, "seed": 1}],
+            },
+        ).status_code
+
+    def replace():
+        return client.post(
+            f"/api/projects/{pid}/scenes/import/ai/apply",
+            json={
+                "mode": "replace",
+                "scenes": [{"title": "Replaced", "subtitle": "S.", "duration_seconds": 5, "seed": 1}],
+            },
+        ).status_code
+
+    statuses = _run_parallel([append, replace])
+    assert set(statuses) <= {200, 409} and statuses.count(200) >= 1
+    scenes = client.get(f"/api/projects/{pid}/scenes").json()["scenes"]
+    titles = [s["title"] for s in scenes]
+    # Final state must equal some sequential composition of the two
+    # operations — never a merge of both intents, never corruption.
+    sequential_outcomes = (
+        (len(scenes) == before + 1 and titles[-1] == "Appended" and "Replaced" not in titles)
+        or titles == ["Replaced"]
+        or titles == ["Replaced", "Appended"]
+    )
+    assert sequential_outcomes, titles
+    assert len({s["id"] for s in scenes}) == len(scenes)
+
+
+def test_parallel_short_patch_vs_scene_append_one_wins(client, project):
+    pid = project["id"]
+    before = len(client.get(f"/api/projects/{pid}/scenes").json()["scenes"])
+
+    def patch_short():
+        return client.patch(
+            f"/api/projects/{pid}/short", json={"duration_seconds": 2}
+        ).status_code
+
+    def append_scene():
+        return client.post(
+            f"/api/projects/{pid}/scenes/import/ai/apply",
+            json={
+                "mode": "append",
+                "scenes": [{"title": "Appended", "subtitle": "S.", "duration_seconds": 5, "seed": 1}],
+            },
+        ).status_code
+
+    statuses = _run_parallel([patch_short, append_scene])
+    assert set(statuses) <= {200, 409} and statuses.count(200) >= 1
+    document = _project_document(client, pid)
+    titles = [s.get("title") for s in document["scenes"]]
+    # No silent loss: every acknowledged success is reflected exactly once,
+    # and the document remains coherent either way.
+    if "Appended" in titles:
+        assert len(document["scenes"]) == before + 1
+    if document["short"]["duration_seconds"] == 2.0:
+        # Short patch landed (possibly serialized after the append).
+        pass
+    assert statuses.count(200) == (1 if "Appended" in titles else 0) + (
+        1 if document["short"]["duration_seconds"] == 2.0 else 0
+    )
+
+
+def test_sequential_appends_still_work(client, project):
+    pid = project["id"]
+    before = len(client.get(f"/api/projects/{pid}/scenes").json()["scenes"])
+    for i in range(2):
+        resp = client.post(
+            f"/api/projects/{pid}/scenes/import/ai/apply",
+            json={
+                "mode": "append",
+                "scenes": [{"title": f"Seq{i}", "subtitle": "S.", "duration_seconds": 5, "seed": i}],
+            },
+        )
+        assert resp.status_code == 200
+    assert len(client.get(f"/api/projects/{pid}/scenes").json()["scenes"]) == before + 2
+
+
+def test_save_document_stale_expected_conflicts(client, project):
+    from fastapi import HTTPException
+
+    from api.app.models import Project
+    from api.app.routers.scenes import _save_document
+
+    pid = project["id"]
+    session_factory = client.app.state.session_factory
+    with session_factory() as session:
+        stale_text = session.get(Project, pid).document_json
+        stale_doc = json.loads(stale_text)
+
+    # Advance the persisted storyboard after capturing the stale revision.
+    assert client.post(
+        f"/api/projects/{pid}/scenes/import/ai/apply",
+        json={
+            "mode": "append",
+            "scenes": [{"title": "Newer", "subtitle": "S.", "duration_seconds": 5, "seed": 9}],
+        },
+    ).status_code == 200
+
+    with session_factory() as session:
+        proj = session.get(Project, pid)
+        with pytest.raises(HTTPException) as excinfo:
+            _save_document(session, proj, stale_doc, stale_text)
+        assert excinfo.value.status_code == 409
+
+    titles = [s.get("title") for s in _project_document(client, pid)["scenes"]]
+    assert "Newer" in titles
+
+
+def test_document_revision_header_guards_stale_mutations(client, project):
+    pid = project["id"]
+    first = client.get(f"/api/projects/{pid}/scenes").json()
+    revision = first["document_revision"]
+    assert revision
+    # Stable across reads while nothing changes.
+    assert client.get(f"/api/projects/{pid}/scenes").json()["document_revision"] == revision
+
+    # Fresh revision: mutation succeeds and rotates the revision.
+    resp = client.patch(
+        f"/api/projects/{pid}/scenes/scene_01",
+        json={"subtitle": "Updated."},
+        headers={"X-Storyboard-Revision": revision},
+    )
+    assert resp.status_code == 200
+    new_revision = resp.json()["document_revision"]
+    assert new_revision != revision
+
+    # The now-stale revision is rejected without mutating anything.
+    resp = client.patch(
+        f"/api/projects/{pid}/scenes/scene_01",
+        json={"subtitle": "Stale overwrite."},
+        headers={"X-Storyboard-Revision": revision},
+    )
+    assert resp.status_code == 409
+    scenes = client.get(f"/api/projects/{pid}/scenes").json()["scenes"]
+    assert scenes[0]["subtitle"] == "Updated."
+
+    # No header (direct API caller): intra-request CAS still applies.
+    resp = client.patch(
+        f"/api/projects/{pid}/scenes/scene_01", json={"subtitle": "Headerless."}
+    )
+    assert resp.status_code == 200

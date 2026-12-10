@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { AssetPicker } from "@/components/AssetPicker";
 import { Notice } from "@/components/Notice";
@@ -11,7 +11,15 @@ import { Shell } from "@/components/Shell";
 import { api, ApiError, assetMediaRef, mediaUrl } from "@/lib/api";
 import { clearDraft, readDraft, useBeforeUnload, writeDraft } from "@/lib/drafts";
 import { formatDate } from "@/lib/format";
-import type { Asset, Project, SceneImportPreview, SceneInfo, SceneList } from "@/lib/types";
+import type {
+  Asset,
+  Project,
+  SceneImportPreview,
+  SceneInfo,
+  SceneList,
+  StoryboardAssistResponse,
+  StoryboardSceneProposal,
+} from "@/lib/types";
 
 interface SceneDraft {
   title: string;
@@ -21,6 +29,13 @@ interface SceneDraft {
   seed: string;
   imagePath: string;
   assetId: string;
+}
+
+function mutationErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof ApiError && err.status === 409) {
+    return "Storyboard changed since you loaded it. Your change was not applied — review the latest scenes, then try again.";
+  }
+  return err instanceof ApiError ? err.message : fallback;
 }
 
 function sceneToDraft(scene: SceneInfo): SceneDraft {
@@ -55,6 +70,10 @@ export default function StoryboardPage() {
     assetId: "",
   });
   const [sceneDirty, setSceneDirty] = useState(false);
+  const [aiEnabled, setAiEnabled] = useState<boolean | null>(null);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiPreview, setAiPreview] = useState<StoryboardAssistResponse | null>(null);
+  const aiRequestRef = useRef(0);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [importMode, setImportMode] = useState<"append" | "replace">("append");
   const [preview, setPreview] = useState<SceneImportPreview | null>(null);
@@ -80,10 +99,17 @@ export default function StoryboardPage() {
     [sceneDraftKey],
   );
 
+  const revisionRef = useRef<string | undefined>(undefined);
+
+  function applySceneList(list: SceneList) {
+    revisionRef.current = list.document_revision;
+    setData(list);
+  }
+
   const refresh = useCallback(
     async (selectId?: string) => {
       const [next, refreshedProject] = await Promise.all([api.listScenes(id), api.getProject(id)]);
-      setData(next);
+      applySceneList(next);
       setProject(refreshedProject);
       const target = selectId ? next.scenes.find((s) => s.id === selectId) : undefined;
       if (target) applyScene(target);
@@ -101,7 +127,7 @@ export default function StoryboardPage() {
     try {
       const [p, scenes] = await Promise.all([api.getProject(id), api.listScenes(id)]);
       setProject(p);
-      setData(scenes);
+      applySceneList(scenes);
       if (scenes.scenes.length > 0) applyScene(scenes.scenes[0]);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to load storyboard.");
@@ -147,13 +173,13 @@ export default function StoryboardPage() {
       if (draft.imageType === "generated") payload.seed = Number(draft.seed) || 1;
       else if (draft.assetId) payload.asset_id = draft.assetId;
       else payload.image_path = draft.imagePath;
-      await api.updateScene(id, selectedId, payload);
+      await api.updateScene(id, selectedId, payload, revisionRef.current);
       clearDraft(sceneDraftKey(selectedId));
       setSceneDirty(false);
       setNotice("Scene saved.");
       await refresh(selectedId);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to save scene.");
+      setError(mutationErrorMessage(err, "Failed to save scene."));
     } finally {
       setBusy(false);
     }
@@ -187,11 +213,11 @@ export default function StoryboardPage() {
     setBusy(true);
     setError(null);
     try {
-      const next = await api.addScene(id, { duration_seconds: 6 });
+      const next = await api.addScene(id, { duration_seconds: 6 }, revisionRef.current);
       await refresh(next.scenes[next.scenes.length - 1].id);
       setNotice("Scene added.");
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to add scene.");
+      setError(mutationErrorMessage(err, "Failed to add scene."));
     } finally {
       setBusy(false);
     }
@@ -203,13 +229,13 @@ export default function StoryboardPage() {
     setBusy(true);
     setError(null);
     try {
+      await api.deleteScene(id, selectedId, revisionRef.current);
       clearDraft(sceneDraftKey(selectedId));
       setSelectedId(null);
-      await api.deleteScene(id, selectedId);
       await refresh();
       setNotice("Scene deleted.");
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to delete scene.");
+      setError(mutationErrorMessage(err, "Failed to delete scene."));
     } finally {
       setBusy(false);
     }
@@ -224,19 +250,35 @@ export default function StoryboardPage() {
     setBusy(true);
     setError(null);
     try {
-      setData(await api.reorderScenes(id, order));
+      applySceneList(await api.reorderScenes(id, order, revisionRef.current));
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to reorder scenes.");
+      setError(mutationErrorMessage(err, "Failed to reorder scenes."));
     } finally {
       setBusy(false);
     }
   }
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getAiStatus()
+      .then((status) => {
+        if (!cancelled) setAiEnabled(status.enabled);
+      })
+      .catch(() => {
+        if (!cancelled) setAiEnabled(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   async function onPreviewImport(mode: "append" | "replace") {
     setImportMode(mode);
     setError(null);
     try {
       setPreview(await api.previewImport(id, mode));
+      setAiPreview(null);
     } catch (err) {
       setPreview(null);
       setError(err instanceof ApiError ? err.message : "Failed to preview import.");
@@ -249,13 +291,61 @@ export default function StoryboardPage() {
     setBusy(true);
     setError(null);
     try {
-      await api.applyImport(id, importMode);
+      await api.applyImport(id, importMode, revisionRef.current);
       setPreview(null);
       setSelectedId(null);
       await refresh();
       setNotice(`Imported scenes from script (${importMode}).`);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to import scenes.");
+      setError(mutationErrorMessage(err, "Failed to import scenes."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onAiDraft() {
+    if (aiBusy) return;
+    const token = ++aiRequestRef.current;
+    setAiBusy(true);
+    setError(null);
+    try {
+      const result = await api.assistStoryboard(id);
+      if (aiRequestRef.current !== token) return; // stale response
+      setAiPreview(result);
+      setPreview(null);
+    } catch (err) {
+      if (aiRequestRef.current !== token) return;
+      setError(err instanceof ApiError ? err.message : "Failed to draft storyboard with AI.");
+    } finally {
+      if (aiRequestRef.current === token) setAiBusy(false);
+    }
+  }
+
+  function updateAiScene(index: number, patch: Partial<StoryboardSceneProposal>) {
+    setAiPreview((current) => {
+      if (!current) return current;
+      const scenes = current.scenes.map((scene, i) => (i === index ? { ...scene, ...patch } : scene));
+      return {
+        ...current,
+        scenes,
+        total_duration_seconds: Math.round(scenes.reduce((sum, s) => sum + (Number(s.duration_seconds) || 0), 0) * 1000) / 1000,
+      };
+    });
+  }
+
+  async function onApplyAiStoryboard() {
+    if (busy || aiBusy || !aiPreview) return;
+    if (importMode === "replace" && !window.confirm("Replace all scenes with the AI draft?")) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.applyAiStoryboard(id, importMode, aiPreview.scenes, revisionRef.current);
+      setAiPreview(null);
+      setSelectedId(null);
+      await refresh();
+      setNotice(`AI storyboard applied (${importMode}).`);
+    } catch (err) {
+      setError(mutationErrorMessage(err, "Failed to apply AI storyboard."));
     } finally {
       setBusy(false);
     }
@@ -290,8 +380,26 @@ export default function StoryboardPage() {
           <button className="btn" onClick={() => void onPreviewImport(importMode)} disabled={busy}>
             Import from script
           </button>
+          <button
+            className="btn"
+            onClick={() => void onAiDraft()}
+            disabled={busy || aiBusy || aiEnabled !== true}
+            title={aiEnabled === false ? "AI assistance is not configured on this server" : undefined}
+          >
+            {aiBusy ? "Drafting…" : "Draft with AI"}
+          </button>
         </div>
       </div>
+      {aiEnabled === true && (
+        <p className="notice" style={{ marginTop: -12, marginBottom: 16 }}>
+          Sends your script text to the configured AI provider.
+        </p>
+      )}
+      {aiEnabled === false && (
+        <p className="notice" style={{ marginTop: -12, marginBottom: 16 }}>
+          AI assistance is not configured on this server.
+        </p>
+      )}
       <ProjectNav projectId={id} />
 
       {notice && <Notice message={notice} onDismiss={() => setNotice(null)} />}
@@ -519,6 +627,59 @@ export default function StoryboardPage() {
           <div style={{ marginTop: 12 }}>
             <button className="btn btn-primary" onClick={() => void onApplyImport()} disabled={busy}>
               {busy ? "Applying…" : `Apply ${preview.mode} import`}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {aiPreview && (
+        <section className="panel" style={{ marginTop: 16 }} aria-label="AI storyboard preview">
+          <div className="panel-title">
+            <h2>AI storyboard preview ({importMode})</h2>
+            <button className="btn btn-sm btn-ghost" onClick={() => setAiPreview(null)}>
+              Discard
+            </button>
+          </div>
+          <p className="notice" style={{ marginBottom: 10 }}>
+            {aiPreview.scenes.length} scenes · {aiPreview.total_duration_seconds}s total · model{" "}
+            {aiPreview.model}. Review and edit freely — nothing is applied until you confirm.
+          </p>
+          <div className="list">
+            {aiPreview.scenes.map((scene, index) => (
+              <div className="row" key={index}>
+                <div className="row-main">
+                  <input
+                    className="input"
+                    style={{ marginBottom: 6 }}
+                    value={scene.title}
+                    maxLength={200}
+                    onChange={(e) => updateAiScene(index, { title: e.target.value })}
+                    aria-label={`Title for proposed scene ${index + 1}`}
+                  />
+                  <input
+                    className="input"
+                    value={scene.subtitle}
+                    maxLength={5000}
+                    onChange={(e) => updateAiScene(index, { subtitle: e.target.value })}
+                    aria-label={`Subtitle for proposed scene ${index + 1}`}
+                  />
+                </div>
+                <input
+                  className="input"
+                  style={{ width: 90 }}
+                  type="number"
+                  min="0.5"
+                  step="0.5"
+                  value={scene.duration_seconds}
+                  onChange={(e) => updateAiScene(index, { duration_seconds: Number(e.target.value) })}
+                  aria-label={`Duration for proposed scene ${index + 1}`}
+                />
+              </div>
+            ))}
+          </div>
+          <div style={{ marginTop: 12 }}>
+            <button className="btn btn-primary" onClick={() => void onApplyAiStoryboard()} disabled={busy || aiBusy}>
+              {busy ? "Applying…" : `Apply ${importMode} AI draft`}
             </button>
           </div>
         </section>
