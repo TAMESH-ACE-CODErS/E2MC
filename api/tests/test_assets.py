@@ -250,6 +250,45 @@ def test_media_route_confined_to_assets_and_exports(client, project, settings):
     assert client.get("/media/..%2F..%2Fsecrets/assets/x.png").status_code == 404
 
 
+def test_media_disconnect_is_swallowed_and_range_preserved(tmp_path):
+    """Stage 5.5: a client hanging up mid-stream must end quietly, while a
+    normal range request still returns exactly the requested bytes."""
+    import asyncio
+
+    from api.app.media import _DisconnectTolerantFileResponse
+
+    target = tmp_path / "clip.mp4"
+    target.write_bytes(b"0123456789abcdef")
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/media/p/exports/clip.mp4",
+        "headers": [(b"range", b"bytes=2-5")],
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+    }
+    sent = []
+
+    async def ok_send(message):
+        sent.append(message)
+
+    async def disconnecting_send(message):
+        sent.append(message)
+        raise ConnectionResetError(10054, "forcibly closed by remote host")
+
+    response = _DisconnectTolerantFileResponse(target)
+    asyncio.run(response(scope, _unused_receive, ok_send))
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    assert body == b"2345"
+
+    sent.clear()
+    response2 = _DisconnectTolerantFileResponse(target)
+    asyncio.run(response2(scope, _unused_receive, disconnecting_send))  # must not raise
+
+
+async def _unused_receive():
+    return {"type": "http.disconnect"}
+
+
 def test_delete_unreconciled_legacy_asset_assigned_by_path_blocked(client, project, settings):
     """Stage 4.5 C1: a legacy file assigned by path before any asset listing
     (so never reconciled) must still be deletion-protected."""

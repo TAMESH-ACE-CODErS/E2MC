@@ -10,7 +10,7 @@ import { Shell } from "@/components/Shell";
 import { StatusChip } from "@/components/StatusChip";
 import { api, ApiError } from "@/lib/api";
 import { formatDate } from "@/lib/format";
-import type { Project } from "@/lib/types";
+import type { Project, Script } from "@/lib/types";
 
 function sceneSummary(project: Project): string {
   const document = project.document as {
@@ -22,9 +22,16 @@ function sceneSummary(project: Project): string {
   return `${scenes} scenes · ${duration}s documentary`;
 }
 
+const SCRIPT_STATUS_LABELS: Record<string, string> = {
+  DRAFT: "Draft",
+  IN_REVIEW: "In review",
+  APPROVED: "Approved",
+};
+
 export default function ProjectPage() {
   const { id } = useParams<{ id: string }>();
   const [project, setProject] = useState<Project | null>(null);
+  const [script, setScript] = useState<Script | null>(null);
   const [notFound, setNotFound] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -43,6 +50,11 @@ export default function ProjectPage() {
       setDescriptionDraft(p.description);
       setDocumentDraft(JSON.stringify(p.document, null, 2));
       setError(null);
+      try {
+        setScript(await api.getScript(id));
+      } catch {
+        setScript(null); // No script yet is a normal state, not an error.
+      }
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         setNotFound(true);
@@ -68,6 +80,20 @@ export default function ProjectPage() {
     } catch {
       return { valid: false, text: "invalid JSON" };
     }
+  })();
+
+  const documentStats = (() => {
+    const doc = (project?.document ?? {}) as {
+      scenes?: unknown[];
+      documentary?: { duration_seconds?: number };
+      short?: { duration_seconds?: number; source_scene_id?: string };
+    };
+    return {
+      scenes: Array.isArray(doc.scenes) ? doc.scenes.length : 0,
+      documentarySeconds: doc.documentary?.duration_seconds ?? 0,
+      shortSeconds: doc.short?.duration_seconds ?? 0,
+      shortSource: doc.short?.source_scene_id ?? "",
+    };
   })();
 
   async function onSaveDetails(event: React.FormEvent) {
@@ -195,6 +221,46 @@ export default function ProjectPage() {
           <div>
             <section className="panel">
               <div className="panel-title">
+                <h2>Workspace</h2>
+              </div>
+              <div className="workspace-cards">
+                <Link className="workspace-card" href={`/projects/${id}/script`}>
+                  <span className="workspace-card-title">Script</span>
+                  <span className="workspace-card-meta">
+                    {script
+                      ? `${SCRIPT_STATUS_LABELS[script.status] ?? script.status} · ${script.word_count} words`
+                      : "Not started"}
+                  </span>
+                  <span className="workspace-card-desc">
+                    {script ? "Continue narration and sections." : "Write the narration for this video."}
+                  </span>
+                </Link>
+                <Link className="workspace-card" href={`/projects/${id}/storyboard`}>
+                  <span className="workspace-card-title">Storyboard</span>
+                  <span className="workspace-card-meta">
+                    {documentStats.scenes} scenes · {documentStats.documentarySeconds}s total
+                    {documentStats.shortSource ? ` · short from ${documentStats.shortSource}` : ""}
+                  </span>
+                  <span className="workspace-card-desc">Edit scenes, visuals and subtitles.</span>
+                </Link>
+                <Link className="workspace-card" href={`/projects/${id}/assets`}>
+                  <span className="workspace-card-title">Assets</span>
+                  <span className="workspace-card-meta">Project images</span>
+                  <span className="workspace-card-desc">Upload and reuse project images.</span>
+                </Link>
+                <Link className="workspace-card" href={`/projects/${id}/production`}>
+                  <span className="workspace-card-title">Production</span>
+                  <span className="workspace-card-meta">
+                    Documentary {documentStats.documentarySeconds}s · Short {documentStats.shortSeconds}s
+                  </span>
+                  <span className="workspace-card-desc">Render, review outputs, tune the short.</span>
+                </Link>
+              </div>
+            </section>
+
+            <details className="panel advanced-doc">
+              <summary>Advanced: storyboard document (JSON)</summary>
+              <div className="panel-title" style={{ marginTop: 12 }}>
                 <h2>Storyboard document</h2>
                 <button className="btn btn-sm" onClick={onSaveDocument} disabled={saving}>
                   {saving ? "Saving…" : "Save document"}
@@ -226,34 +292,10 @@ export default function ProjectPage() {
               <p className="notice" style={{ marginTop: 8 }}>
                 The storyboard schema is validated by the backend on save.
               </p>
-            </section>
+            </details>
           </div>
 
           <div>
-            <section className="panel">
-              <div className="panel-title">
-                <h2>Workspace</h2>
-              </div>
-              <ul className="link-list">
-                <li>
-                  <Link href={`/projects/${id}/script`}>Script</Link>
-                  <span>Draft narration and sections.</span>
-                </li>
-                <li>
-                  <Link href={`/projects/${id}/storyboard`}>Storyboard</Link>
-                  <span>Edit scenes, visuals and subtitles.</span>
-                </li>
-                <li>
-                  <Link href={`/projects/${id}/assets`}>Assets</Link>
-                  <span>Upload and reuse project images.</span>
-                </li>
-                <li>
-                  <Link href={`/projects/${id}/production`}>Production</Link>
-                  <span>Render, review outputs, tune the short.</span>
-                </li>
-              </ul>
-            </section>
-
             <section className="panel">
               <div className="panel-title">
                 <h2>Project details</h2>

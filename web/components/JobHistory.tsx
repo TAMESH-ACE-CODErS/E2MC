@@ -13,84 +13,117 @@ interface JobHistoryProps {
   retryingId?: string | null;
 }
 
-export function JobHistory({ jobs, onRetry, retryingId }: JobHistoryProps) {
-  const [mediaAvailable, setMediaAvailable] = useState<Record<string, boolean>>({});
+const ACTIVE_STATUSES = new Set(["QUEUED", "RUNNING"]);
 
-  // Confirm completed exports exist before offering playback or downloads.
+export function JobHistory({ jobs, onRetry, retryingId }: JobHistoryProps) {
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
+
+  // The newest job and any in-flight jobs start expanded; older completed
+  // renders stay collapsed until the user asks for them.
   useEffect(() => {
-    const refs = jobs
-      .flatMap((job) => [job.output_documentary, job.output_short])
-      .filter((ref): ref is string => ref != null && !(ref in mediaAvailable));
-    let cancelled = false;
-    for (const ref of refs) {
-      fetch(mediaUrl(ref), { method: "HEAD" })
-        .then((response) => {
-          if (!cancelled) setMediaAvailable((prev) => ({ ...prev, [ref]: response.ok }));
-        })
-        .catch(() => {
-          if (!cancelled) setMediaAvailable((prev) => ({ ...prev, [ref]: false }));
-        });
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [jobs, mediaAvailable]);
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      let changed = false;
+      const ensure = (id: string) => {
+        if (!next.has(id)) {
+          next.add(id);
+          changed = true;
+        }
+      };
+      if (jobs[0]) ensure(jobs[0].id);
+      for (const job of jobs) {
+        if (ACTIVE_STATUSES.has(job.status)) ensure(job.id);
+      }
+      return changed ? next : prev;
+    });
+  }, [jobs]);
+
+  function toggleExpanded(jobId: string) {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(jobId)) {
+        next.delete(jobId);
+      } else {
+        next.add(jobId);
+      }
+      return next;
+    });
+  }
 
   return (
     <div aria-live="polite">
-      {jobs.map((job) => (
-        <div className="job-row" key={job.id}>
-          <div className="job-head">
-            <StatusChip status={job.status} />
-            <span className="job-id">{job.id.slice(0, 10)}</span>
-          </div>
-          <div className="row-meta">
-            {formatDate(job.created_at)}
-            {job.finished_at ? ` → ${formatDate(job.finished_at)}` : ""}
-          </div>
-          {job.config && (
-            <div className="row-meta">
-              {job.config.scene_count} scenes · {job.config.total_duration_seconds}s · audio{" "}
-              {job.config.audio_source}
-              {job.config.subtitles ? " · subtitles" : ""}
-            </div>
-          )}
-          {job.error && <div className="job-error">{job.error}</div>}
+      {jobs.map((job, index) => {
+        const expanded = expandedIds.has(job.id);
+        const renderNo = jobs.length - index;
+        return (
+          <div className="job-row" key={job.id}>
+            <button
+              type="button"
+              className="job-toggle"
+              aria-expanded={expanded}
+              aria-label={`Render ${renderNo}, ${job.status}${expanded ? ", collapse" : ", expand"}`}
+              onClick={() => toggleExpanded(job.id)}
+            >
+              <StatusChip status={job.status} />
+              <span className="job-render-no">Render #{renderNo}</span>
+              {index === 0 && <span className="chip chip-latest">Latest</span>}
+              <span className="job-toggle-time">
+                {formatDate(job.created_at)}
+                {job.finished_at ? ` → ${formatDate(job.finished_at)}` : ""}
+              </span>
+              <span className="job-chevron" aria-hidden="true">
+                {expanded ? "▾" : "▸"}
+              </span>
+            </button>
 
-          {job.status === "FAILED" && onRetry && (
-            <div className="job-actions">
-              <button
-                className="btn btn-sm"
-                onClick={() => onRetry(job)}
-                disabled={retryingId === job.id}
-              >
-                {retryingId === job.id ? "Retrying…" : "Retry render"}
-              </button>
-            </div>
-          )}
+            {expanded && (
+              <div className="job-details">
+                {job.config && (
+                  <div className="row-meta">
+                    {job.config.scene_count} scenes · {job.config.total_duration_seconds}s · audio{" "}
+                    {job.config.audio_source}
+                    {job.config.subtitles ? " · subtitles" : ""}
+                  </div>
+                )}
+                {job.error && <div className="job-error">{job.error}</div>}
 
-          {(job.output_documentary || job.output_short) && (
-            <div className="job-outputs">
-              {job.output_documentary && (
-                <OutputPreview
-                  label="Documentary"
-                  refValue={job.output_documentary}
-                  available={mediaAvailable[job.output_documentary]}
-                  vertical={false}
-                />
-              )}
-              {job.output_short && (
-                <OutputPreview
-                  label="Short vertical"
-                  refValue={job.output_short}
-                  available={mediaAvailable[job.output_short]}
-                  vertical
-                />
-              )}
-            </div>
-          )}
-        </div>
-      ))}
+                {job.status === "FAILED" && onRetry && (
+                  <div className="job-actions">
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => onRetry(job)}
+                      disabled={retryingId === job.id}
+                    >
+                      {retryingId === job.id ? "Retrying…" : "Retry render"}
+                    </button>
+                  </div>
+                )}
+
+                {(job.output_documentary || job.output_short) && (
+                  <div className="job-outputs">
+                    {job.output_documentary && (
+                      <OutputPreview
+                        key={job.output_documentary}
+                        label="Documentary"
+                        refValue={job.output_documentary}
+                        vertical={false}
+                      />
+                    )}
+                    {job.output_short && (
+                      <OutputPreview
+                        key={job.output_short}
+                        label="Short vertical"
+                        refValue={job.output_short}
+                        vertical
+                      />
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -98,14 +131,14 @@ export function JobHistory({ jobs, onRetry, retryingId }: JobHistoryProps) {
 function OutputPreview({
   label,
   refValue,
-  available,
   vertical,
 }: {
   label: string;
   refValue: string;
-  available: boolean | undefined;
   vertical: boolean;
 }) {
+  const [activated, setActivated] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [downloadFailed, setDownloadFailed] = useState(false);
 
@@ -140,12 +173,6 @@ function OutputPreview({
     }
   }
 
-  if (available === false) {
-    return <span className="job-output-missing">{label} export unavailable on disk</span>;
-  }
-  if (available === undefined) {
-    return <span className="job-output-missing">{label}: checking export…</span>;
-  }
   return (
     <div className="job-output">
       <div className="job-output-head">
@@ -157,13 +184,33 @@ function OutputPreview({
           {downloading ? "Downloading…" : "Download"}
         </button>
       </div>
-      <video
-        key={refValue}
-        className={vertical ? "job-video job-video-vertical" : "job-video"}
-        controls
-        preload="metadata"
-        src={mediaUrl(refValue)}
-      />
+      {!activated ? (
+        <div className={vertical ? "job-frame job-frame-vertical" : "job-frame"}>
+          <button
+            type="button"
+            className="job-play"
+            onClick={() => setActivated(true)}
+            aria-label={`Play ${label} preview`}
+          >
+            ▶ Play preview
+          </button>
+        </div>
+      ) : (
+        <video
+          key={refValue}
+          className={vertical ? "job-video job-video-vertical" : "job-video"}
+          controls
+          autoPlay
+          preload="auto"
+          src={mediaUrl(refValue)}
+          onError={() => setLoadFailed(true)}
+        />
+      )}
+      {loadFailed && (
+        <div className="job-output-error" role="alert">
+          {label} preview unavailable — the file may be missing. Try Download instead.
+        </div>
+      )}
       {downloadFailed && (
         <div className="job-output-error" role="alert">
           Download failed. Use Open to open the file instead.

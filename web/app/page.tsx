@@ -23,6 +23,11 @@ function sceneCount(project: Project): number {
   return Array.isArray(scenes) ? scenes.length : 0;
 }
 
+function documentarySeconds(project: Project): number {
+  const documentary = project.document?.documentary as { duration_seconds?: number } | undefined;
+  return documentary?.duration_seconds ?? 0;
+}
+
 export default function ProjectsPage() {
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [filter, setFilter] = useState<Filter>("ACTIVE");
@@ -191,6 +196,7 @@ export default function ProjectsPage() {
                 {project.description && <div className="row-desc">{project.description}</div>}
                 <div className="row-meta">
                   Updated {formatDate(project.updated_at)} · {sceneCount(project)} scenes
+                  {documentarySeconds(project) > 0 ? ` · ${documentarySeconds(project)}s documentary` : ""}
                 </div>
               </div>
               <StatusChip status={project.status} />

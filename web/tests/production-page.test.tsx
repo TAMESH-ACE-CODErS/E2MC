@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -113,23 +113,55 @@ describe("Production page", () => {
       expect.stringContaining("/media/proj1/exports/short_vertical.mp4"),
     );
 
+    // Players are lazy: nothing mounts a <video> until Play is clicked.
+    expect(document.querySelectorAll("video")).toHaveLength(0);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Play Documentary preview" }));
     const videos = document.querySelectorAll("video");
-    expect(videos).toHaveLength(2);
+    expect(videos).toHaveLength(1);
     expect(videos[0].getAttribute("src")).toContain("/media/proj1/exports/documentary_60s.mp4");
   });
 
-  it("marks exports unavailable when the media file is missing", async () => {
+  it("shows an unavailable preview state when playback fails to load", async () => {
     routedFetch([
       ["/api/projects/proj1/preflight", () => jsonResponse(readyPreflight)],
       ["/api/projects/proj1/jobs", () => jsonResponse([completedJob])],
       ["/api/projects/proj1/scenes", () => jsonResponse(sceneList())],
       ["/api/projects/proj1", () => jsonResponse(project)],
-      ["/media/", () => jsonResponse({ detail: "Not Found" }, 404)],
     ]);
+    const user = userEvent.setup();
     render(<ProductionPage />);
-    expect(await screen.findByText("Documentary export unavailable on disk")).toBeInTheDocument();
-    expect(screen.getByText("Short vertical export unavailable on disk")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Download" })).not.toBeInTheDocument();
+    expect(await screen.findByText("Completed")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Play Documentary preview" }));
+    const video = document.querySelector("video");
+    expect(video).not.toBeNull();
+    fireEvent.error(video as Element);
+    expect(await screen.findByText(/preview unavailable/)).toBeInTheDocument();
+  });
+
+  it("collapses older jobs and expands them on demand", async () => {
+    const olderJob: Job = {
+      ...completedJob,
+      id: "older1234567890",
+      output_documentary: "proj1/exports/olderjob/documentary_60s.mp4",
+      output_short: "proj1/exports/olderjob/short_vertical.mp4",
+      created_at: "2026-12-09T09:00:00Z",
+    };
+    routedFetch(
+      baseRoutes([
+        ["/api/projects/proj1/jobs", () => jsonResponse([completedJob, olderJob])],
+      ]),
+    );
+    const user = userEvent.setup();
+    render(<ProductionPage />);
+    expect(await screen.findByText("Render #2")).toBeInTheDocument();
+    expect(screen.getByText("Render #1")).toBeInTheDocument();
+    expect(screen.getAllByText("Latest")).toHaveLength(1);
+    // Only the latest (expanded) job exposes its outputs initially.
+    expect(screen.getAllByRole("link", { name: "Open" })).toHaveLength(2);
+
+    await user.click(screen.getByRole("button", { name: /Render 1, COMPLETED/ }));
+    expect(screen.getAllByRole("link", { name: "Open" })).toHaveLength(4);
   });
 
   it("downloads an export via blob without leaving the page", async () => {

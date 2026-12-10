@@ -55,3 +55,11 @@ def test_unhandled_errors_return_json_500(settings, monkeypatch):
         resp = client.get("/api/projects")
         assert resp.status_code == 500
         assert resp.json() == {"detail": "Internal server error."}
+
+
+def test_health_alias_matches_api_health(client):
+    api = client.get("/api/health")
+    alias = client.get("/health")
+    assert api.status_code == 200
+    assert alias.status_code == 200
+    assert alias.json() == api.json() == {"status": "ok", "service": "e2mc-api"}

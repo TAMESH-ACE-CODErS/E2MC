@@ -20,6 +20,23 @@ def _not_found() -> HTTPException:
     return HTTPException(status_code=404, detail="Not found.")
 
 
+class _DisconnectTolerantFileResponse(FileResponse):
+    """FileResponse that ends quietly when the client hangs up mid-stream.
+
+    Browsers cancel video range requests on seek, pause churn, navigation
+    and player unmount; the resulting BrokenPipe/ConnectionReset during
+    sending is a client disconnect, not a server failure. Only those two
+    connection errors are swallowed — filesystem and other streaming
+    errors still propagate.
+    """
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+
 @router.api_route("/media/{project_id}/{kind}/{file_path:path}", methods=["GET", "HEAD"])
 def serve_media(project_id: str, kind: str, file_path: str, request: Request):
     if kind not in ALLOWED_KINDS or not file_path:
@@ -42,4 +59,4 @@ def serve_media(project_id: str, kind: str, file_path: str, request: Request):
 
     if not candidate.is_file():
         raise _not_found()
-    return FileResponse(candidate)
+    return _DisconnectTolerantFileResponse(candidate)

@@ -91,6 +91,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(media_router)
 
     @app.get("/api/health")
+    @app.get("/health")
     def health():
         return {"status": "ok", "service": "e2mc-api"}
 

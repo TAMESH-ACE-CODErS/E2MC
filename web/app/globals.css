@@ -744,6 +744,80 @@ a.btn:hover {
   align-items: center;
 }
 
+.job-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.job-render-no {
+  font-weight: 600;
+  font-size: var(--text-sm);
+}
+
+.job-toggle-time {
+  margin-left: auto;
+  color: var(--faint);
+  font-size: var(--text-xs);
+}
+
+.job-chevron {
+  color: var(--faint);
+  font-size: var(--text-xs);
+  flex-shrink: 0;
+}
+
+.chip-latest {
+  color: var(--accent);
+  border-color: rgba(143, 176, 255, 0.35);
+  background: var(--accent-dim);
+}
+
+.job-details {
+  margin-top: var(--space-2);
+}
+
+.job-frame {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 16 / 9;
+  width: 100%;
+  background: #000;
+}
+
+.job-frame-vertical {
+  aspect-ratio: 9 / 16;
+  width: min(250px, 100%);
+  max-height: 440px;
+  margin: 8px auto;
+}
+
+.job-play {
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  padding: 8px 18px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease;
+}
+
+.job-play:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .job-id {
   font-family: var(--font-mono);
   font-size: 10.5px;
@@ -1119,6 +1193,59 @@ select.input:focus-visible {
 .link-list span {
   color: var(--muted);
   font-size: var(--text-sm);
+}
+
+.workspace-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.workspace-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--text);
+  transition: border-color 120ms ease;
+}
+
+.workspace-card:hover {
+  border-color: var(--accent);
+  text-decoration: none;
+}
+
+.workspace-card-title {
+  font-weight: 600;
+  font-size: var(--text-base);
+}
+
+.workspace-card-meta {
+  color: var(--accent);
+  font-size: var(--text-xs);
+  font-family: var(--font-mono);
+}
+
+.workspace-card-desc {
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+
+.advanced-doc summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-family: var(--font-display);
+  font-size: var(--text-base);
+  list-style-position: inside;
+}
+
+@media (max-width: 560px) {
+  .workspace-cards {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* asset library */
@@ -1518,9 +1645,10 @@ select.input:focus-visible {
 }
 
 .job-video-vertical {
-  width: auto;
-  height: 280px;
-  max-width: 100%;
+  aspect-ratio: 9 / 16;
+  width: min(250px, 100%);
+  height: auto;
+  max-height: 440px;
   margin: 8px auto;
 }
 
