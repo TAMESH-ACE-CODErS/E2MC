@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, String, Text
+from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -30,6 +30,7 @@ class Project(Base):
 
     jobs = relationship("Job", back_populates="project", cascade="all, delete-orphan")
     script = relationship("Script", back_populates="project", uselist=False, cascade="all, delete-orphan")
+    assets = relationship("Asset", back_populates="project", cascade="all, delete-orphan")
 
 
 class Script(Base):
@@ -44,6 +45,31 @@ class Script(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
     project = relationship("Project", back_populates="script")
+
+
+class Asset(Base):
+    """Metadata for an uploaded project asset.
+
+    Files stay on disk; this table makes them discoverable and safe to manage.
+    Added as a new table so existing databases upgrade via create_all().
+    """
+
+    __tablename__ = "assets"
+    __table_args__ = (UniqueConstraint("project_id", "filename", name="uq_asset_project_filename"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    original_name: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    format: Mapped[str] = mapped_column(String(16), default="", nullable=False)
+    width: Mapped[int] = mapped_column(default=0, nullable=False)
+    height: Mapped[int] = mapped_column(default=0, nullable=False)
+    size_bytes: Mapped[int] = mapped_column(default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+    project = relationship("Project", back_populates="assets")
 
 
 class Job(Base):

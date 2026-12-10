@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from ..deps import get_session
-from ..models import Project
+from ..models import Asset, Project
 from ..schemas import (
     SceneCreate,
     SceneImportPreview,
@@ -150,9 +150,29 @@ def update_scene(
     session: Session = Depends(get_session),
 ):
     project = _get_project(session, project_id)
-    if payload.image_path is not None:
+    if payload.asset_id is not None and payload.image_path is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="Send either asset_id or image_path, not both.",
+        )
+
+    image_path = payload.image_path
+    if payload.asset_id is not None:
+        asset = (
+            session.query(Asset)
+            .filter(Asset.id == payload.asset_id, Asset.project_id == project.id)
+            .first()
+        )
+        if asset is None:
+            raise HTTPException(status_code=404, detail="Asset not found.")
+        candidate = request.app.state.settings.projects_dir / project.id / "assets" / asset.filename
+        if not candidate.is_file():
+            raise HTTPException(status_code=422, detail="Asset file not found.")
+        image_path = str(candidate)
+
+    if image_path is not None:
         assets_dir = (request.app.state.settings.projects_dir / project_id / "assets").resolve()
-        candidate = Path(payload.image_path)
+        candidate = Path(image_path)
         try:
             candidate.resolve().relative_to(assets_dir)
         except ValueError as exc:
@@ -171,7 +191,7 @@ def update_scene(
             subtitle=payload.subtitle,
             duration_seconds=payload.duration_seconds,
             seed=payload.seed,
-            image_path=payload.image_path,
+            image_path=image_path,
         ),
     )
 

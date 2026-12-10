@@ -106,3 +106,188 @@ def test_remove_asset_restores_generated_visual(client, project):
     assert scene["image"]["seed"] == 42
     # The uploaded file is never deleted automatically.
     assert Path(asset["path"]).is_file()
+
+def test_asset_list_includes_metadata(client, project):
+    asset = _upload(client, project["id"]).json()
+    assert asset["id"]
+    assert asset["original_name"] == "visual.png"
+    assert asset["format"] == "PNG"
+    assert asset["width"] == 32
+    assert asset["height"] == 32
+    assert asset["created_at"].endswith("Z")
+    assert asset["used_by_scene_ids"] == []
+    assert asset["missing"] is False
+
+    listed = client.get(f"/api/projects/{project['id']}/assets").json()
+    assert [item["id"] for item in listed] == [asset["id"]]
+
+
+def test_asset_list_reconciles_legacy_files(client, project, settings):
+    legacy = settings.projects_dir / project["id"] / "assets" / "legacy.png"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(_png_bytes())
+
+    listed = client.get(f"/api/projects/{project['id']}/assets").json()
+    names = {item["filename"] for item in listed}
+    assert "legacy.png" in names
+    entry = next(item for item in listed if item["filename"] == "legacy.png")
+    assert entry["format"] == "PNG"
+    assert entry["width"] == 32
+
+    # Reconciliation is idempotent.
+    again = client.get(f"/api/projects/{project['id']}/assets").json()
+    assert len([i for i in again if i["filename"] == "legacy.png"]) == 1
+
+
+def test_asset_thumbnail(client, project):
+    asset = _upload(client, project["id"]).json()
+    resp = client.get(f"/api/projects/{project['id']}/assets/{asset['filename']}/thumbnail")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/jpeg"
+    assert len(resp.content) > 0
+
+
+def test_asset_thumbnail_unknown(client, project):
+    resp = client.get(f"/api/projects/{project['id']}/assets/nope.png/thumbnail")
+    assert resp.status_code == 404
+
+
+def test_delete_unused_asset_removes_file(client, project):
+    asset = _upload(client, project["id"]).json()
+    resp = client.delete(f"/api/projects/{project['id']}/assets/{asset['filename']}")
+    assert resp.status_code == 204
+    assert not Path(asset["path"]).exists()
+    assert client.get(f"/api/projects/{project['id']}/assets").json() == []
+
+
+def test_delete_used_asset_blocked(client, project):
+    asset = _upload(client, project["id"]).json()
+    assigned = client.patch(
+        f"/api/projects/{project['id']}/scenes/scene_01", json={"asset_id": asset["id"]}
+    )
+    assert assigned.status_code == 200
+    assert assigned.json()["scenes"][0]["image"]["path"] == asset["path"]
+
+    resp = client.delete(f"/api/projects/{project['id']}/assets/{asset['filename']}")
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["scene_ids"] == ["scene_01"]
+    assert Path(asset["path"]).is_file()
+
+
+def test_asset_reusable_across_scenes(client, project):
+    asset = _upload(client, project["id"]).json()
+    for scene_id in ("scene_01", "scene_02"):
+        resp = client.patch(
+            f"/api/projects/{project['id']}/scenes/{scene_id}", json={"asset_id": asset["id"]}
+        )
+        assert resp.status_code == 200
+    listed = client.get(f"/api/projects/{project['id']}/assets").json()
+    entry = next(item for item in listed if item["id"] == asset["id"])
+    assert sorted(entry["used_by_scene_ids"]) == ["scene_01", "scene_02"]
+
+
+def test_asset_id_and_image_path_together_rejected(client, project):
+    asset = _upload(client, project["id"]).json()
+    resp = client.patch(
+        f"/api/projects/{project['id']}/scenes/scene_01",
+        json={"asset_id": asset["id"], "image_path": asset["path"]},
+    )
+    assert resp.status_code == 422
+
+
+def test_asset_cross_project_access_404(client, project):
+    other = client.post("/api/projects", json={"name": "Other"}).json()
+    asset = _upload(client, project["id"]).json()
+    resp = client.delete(f"/api/projects/{other['id']}/assets/{asset['filename']}")
+    assert resp.status_code == 404
+    asserted = client.patch(
+        f"/api/projects/{other['id']}/scenes/scene_01", json={"asset_id": asset["id"]}
+    )
+    assert asserted.status_code == 404
+
+
+def test_delete_asset_blocked_during_active_render(client, project, monkeypatch):
+    import time
+
+    from api.app.services.render_service import RenderResult
+
+    def slow_render(project_id, project_dir, document, job_id=None):
+        time.sleep(0.8)
+        return RenderResult("exports/documentary_60s.mp4", "exports/short_vertical.mp4")
+
+    monkeypatch.setattr("api.app.services.render_service.render_project", slow_render)
+    asset = _upload(client, project["id"]).json()
+    job = client.post(f"/api/projects/{project['id']}/render")
+    assert job.status_code == 202
+
+    resp = client.delete(f"/api/projects/{project['id']}/assets/{asset['filename']}")
+    assert resp.status_code == 409
+    assert Path(asset["path"]).is_file()
+
+
+def test_delete_unreconciled_legacy_asset_assigned_by_path_blocked(client, project, settings):
+    """Stage 4.5 C1: a legacy file assigned by path before any asset listing
+    (so never reconciled) must still be deletion-protected."""
+    assets_dir = settings.projects_dir / project["id"] / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    legacy = assets_dir / "legacy-orphan.png"
+    legacy.write_bytes(_png_bytes())
+
+    assigned = client.patch(
+        f"/api/projects/{project['id']}/scenes/scene_01", json={"image_path": str(legacy)}
+    )
+    assert assigned.status_code == 200
+
+    resp = client.delete(f"/api/projects/{project['id']}/assets/legacy-orphan.png")
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["scene_ids"] == ["scene_01"]
+    assert legacy.is_file()
+    document = client.get(f"/api/projects/{project['id']}").json()["document"]
+    assert document["scenes"][0]["image"]["path"] == str(legacy)
+
+
+def test_delete_unindexable_orphan_guards(client, project, settings):
+    """Stage 4.5 C1: files reconciliation cannot index still get the same
+    usage/active-render protection; unused ones remain deletable."""
+    assets_dir = settings.projects_dir / project["id"] / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    broken = assets_dir / "broken-orphan.png"
+    broken.write_bytes(b"not an image")
+
+    assigned = client.patch(
+        f"/api/projects/{project['id']}/scenes/scene_01", json={"image_path": str(broken)}
+    )
+    assert assigned.status_code == 200
+    resp = client.delete(f"/api/projects/{project['id']}/assets/broken-orphan.png")
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["scene_ids"] == ["scene_01"]
+    assert broken.is_file()
+
+    assert client.patch(
+        f"/api/projects/{project['id']}/scenes/scene_01", json={"seed": 11}
+    ).status_code == 200
+    resp = client.delete(f"/api/projects/{project['id']}/assets/broken-orphan.png")
+    assert resp.status_code == 204
+    assert not broken.exists()
+
+
+def test_delete_unused_orphan_blocked_during_active_render(client, project, settings, monkeypatch):
+    import time
+
+    from api.app.services.render_service import RenderResult
+
+    def slow_render(project_id, project_dir, document, job_id=None):
+        time.sleep(0.8)
+        return RenderResult("exports/documentary_60s.mp4", "exports/short_vertical.mp4")
+
+    monkeypatch.setattr("api.app.services.render_service.render_project", slow_render)
+    assets_dir = settings.projects_dir / project["id"] / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    orphan = assets_dir / "idle-orphan.png"
+    orphan.write_bytes(b"not an image")
+
+    job = client.post(f"/api/projects/{project['id']}/render")
+    assert job.status_code == 202
+    resp = client.delete(f"/api/projects/{project['id']}/assets/idle-orphan.png")
+    assert resp.status_code == 409
+    assert orphan.is_file()

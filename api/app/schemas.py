@@ -80,10 +80,22 @@ class PreflightOut(BaseModel):
 
 
 class AssetOut(BaseModel):
+    id: str
     filename: str
+    original_name: str
+    format: str
+    width: int
+    height: int
     path: str
     media_ref: str
     size_bytes: int
+    created_at: datetime
+    used_by_scene_ids: list[str] = Field(default_factory=list)
+    missing: bool = False
+
+    @field_serializer("created_at")
+    def _serialize_created(self, value: datetime) -> str:
+        return _utc_iso(value) or ""
 
 
 SCRIPT_STATUSES = ("DRAFT", "IN_REVIEW", "APPROVED")
@@ -139,6 +151,7 @@ class SceneUpdate(BaseModel):
     duration_seconds: Optional[float] = Field(default=None, gt=0, le=3600)
     seed: Optional[int] = None
     image_path: Optional[str] = Field(default=None, max_length=1000)
+    asset_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class SceneReorder(BaseModel):
