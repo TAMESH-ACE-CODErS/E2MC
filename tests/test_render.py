@@ -88,3 +88,38 @@ def test_run_raises_render_error_when_ffmpeg_missing(monkeypatch):
     monkeypatch.setattr(ffmpeg_module, "get_ffmpeg", lambda: None)
     with pytest.raises(RenderError):
         ffmpeg_module.run(["ffmpeg", "-version"])
+
+
+def test_binary_discovery_falls_back_to_static_ffmpeg(monkeypatch):
+    state = {"added": False}
+
+    def fake_which(name):
+        if state["added"] and name in ("ffmpeg", "ffprobe"):
+            return f"C:/tools/{name}.exe"
+        return None
+
+    def fake_add_paths(weak=False):
+        state["added"] = True
+
+    import static_ffmpeg
+
+    monkeypatch.setattr(ffmpeg_module, "_paths_ready", False)
+    monkeypatch.setattr(ffmpeg_module.shutil, "which", fake_which)
+    monkeypatch.setattr(static_ffmpeg, "add_paths", fake_add_paths)
+    assert ffmpeg_module.get_ffmpeg() == "C:/tools/ffmpeg.exe"
+    assert ffmpeg_module.get_ffprobe() == "C:/tools/ffprobe.exe"
+
+
+def test_binary_discovery_prefers_system_ffmpeg(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ffmpeg_module, "_paths_ready", False)
+    monkeypatch.setattr(
+        ffmpeg_module.shutil,
+        "which",
+        lambda name: calls.append(name) or f"C:/system/{name}.exe",
+    )
+    import static_ffmpeg
+
+    monkeypatch.setattr(static_ffmpeg, "add_paths", lambda weak=False: (_ for _ in ()).throw(AssertionError("must not be called")))
+    assert ffmpeg_module.get_ffmpeg() == "C:/system/ffmpeg.exe"
+    assert ffmpeg_module.get_ffprobe() == "C:/system/ffprobe.exe"

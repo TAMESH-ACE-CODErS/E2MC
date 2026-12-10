@@ -11,6 +11,23 @@ def _env_path(name: str, default: Path) -> Path:
 
 BASE_DIR = Path(__file__).resolve().parents[2]  # repo root
 
+DEFAULT_MAX_REQUEST_BYTES = 12 * 1024 * 1024  # 12 MiB: 10 MiB asset + multipart overhead
+MAX_CONFIGURABLE_MAX_REQUEST_BYTES = 64 * 1024 * 1024
+
+
+def _env_max_request_bytes() -> int:
+    """Read E2MC_MAX_REQUEST_BYTES; fall back to the default when invalid/unreasonable."""
+    raw = os.environ.get("E2MC_MAX_REQUEST_BYTES")
+    if raw is None:
+        return DEFAULT_MAX_REQUEST_BYTES
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_REQUEST_BYTES
+    if value <= 0 or value > MAX_CONFIGURABLE_MAX_REQUEST_BYTES:
+        return DEFAULT_MAX_REQUEST_BYTES
+    return value
+
 
 class Settings:
     def __init__(self) -> None:
@@ -20,6 +37,7 @@ class Settings:
         )
         origins = os.environ.get("E2MC_CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
         self.cors_origins = [o.strip() for o in origins.split(",") if o.strip()]
+        self.max_request_bytes = _env_max_request_bytes()
 
     @property
     def projects_dir(self) -> Path:

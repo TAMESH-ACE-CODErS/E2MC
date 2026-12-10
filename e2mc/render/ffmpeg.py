@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
@@ -5,17 +6,32 @@ from typing import List, Optional, Sequence, Tuple
 from ..errors import RenderError
 
 FPS = 30
+_paths_ready = False
+
+
+def _ensure_binaries_on_path() -> None:
+    """Resolve FFmpeg/FFprobe from PATH, falling back to the static-ffmpeg package."""
+    global _paths_ready
+    if _paths_ready:
+        return
+    _paths_ready = True
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        return
+    try:
+        import static_ffmpeg
+
+        static_ffmpeg.add_paths(weak=True)
+    except Exception:  # noqa: BLE001 - best effort; callers report missing binaries
+        pass
 
 
 def get_ffmpeg() -> Optional[str]:
-    import shutil
-
+    _ensure_binaries_on_path()
     return shutil.which("ffmpeg")
 
 
 def get_ffprobe() -> Optional[str]:
-    import shutil
-
+    _ensure_binaries_on_path()
     return shutil.which("ffprobe")
 
 

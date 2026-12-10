@@ -105,5 +105,26 @@ def test_hard_delete_project(client, project):
     assert client.get(f"/api/projects/{project['id']}").status_code == 404
 
 
+def test_hard_delete_removes_job_configs(client, project, settings):
+    from api.app.db import build_engine, build_session_factory
+    from api.app.models import Job, JobConfig
+
+    engine = build_engine(settings)
+    factory = build_session_factory(engine)
+    with factory() as session:
+        job = Job(project_id=project["id"], status="COMPLETED")
+        session.add(job)
+        session.flush()
+        session.add(JobConfig(job_id=job.id, config_json="{}"))
+        session.commit()
+        job_id = job.id
+
+    resp = client.delete(f"/api/projects/{project['id']}?hard=true")
+    assert resp.status_code == 200
+    with factory() as session:
+        assert session.get(Job, job_id) is None
+        assert session.query(JobConfig).filter(JobConfig.job_id == job_id).count() == 0
+
+
 def test_invalid_status_filter(client):
     assert client.get("/api/projects?status=BOGUS").status_code == 422

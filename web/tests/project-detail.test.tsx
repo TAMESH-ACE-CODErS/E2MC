@@ -26,7 +26,8 @@ function routedFetch(routes: Route[]) {
 }
 
 const jobsFirst: Route[] = [
-  ["/api/projects/proj1/jobs", () => jsonResponse([])],
+  ["/api/projects/proj1/preflight", () => jsonResponse({ ready: true, blocking: [], warnings: [], scenes: [] })],
+    ["/api/projects/proj1/jobs", () => jsonResponse([])],
   ["/api/projects/proj1", () => jsonResponse(project)],
 ];
 
@@ -45,7 +46,8 @@ describe("Project details page", () => {
 
   it("shows a not-found state for invalid project ids", async () => {
     routedFetch([
-      ["/api/projects/proj1/jobs", () => jsonResponse({ detail: "Project not found." }, 404)],
+      ["/api/projects/proj1/preflight", () => jsonResponse({ ready: true, blocking: [], warnings: [], scenes: [] })],
+    ["/api/projects/proj1/jobs", () => jsonResponse({ detail: "Project not found." }, 404)],
       ["/api/projects/proj1", () => jsonResponse({ detail: "Project not found." }, 404)],
     ]);
     render(<ProjectPage />);
@@ -55,7 +57,8 @@ describe("Project details page", () => {
 
   it("renders job status, timestamps and export links", async () => {
     routedFetch([
-      ["/api/projects/proj1/jobs", () => jsonResponse([completedJob])],
+      ["/api/projects/proj1/preflight", () => jsonResponse({ ready: true, blocking: [], warnings: [], scenes: [] })],
+    ["/api/projects/proj1/jobs", () => jsonResponse([completedJob])],
       ["/api/projects/proj1", () => jsonResponse(project)],
       ["/media/", () => jsonResponse({}, 200)],
     ]);
@@ -70,13 +73,36 @@ describe("Project details page", () => {
 
   it("marks exports unavailable when the media file is missing", async () => {
     routedFetch([
-      ["/api/projects/proj1/jobs", () => jsonResponse([completedJob])],
+      ["/api/projects/proj1/preflight", () => jsonResponse({ ready: true, blocking: [], warnings: [], scenes: [] })],
+    ["/api/projects/proj1/jobs", () => jsonResponse([completedJob])],
       ["/api/projects/proj1", () => jsonResponse(project)],
       ["/media/", () => jsonResponse({ detail: "Not Found" }, 404)],
     ]);
     render(<ProjectPage />);
     expect(await screen.findByText("Documentary export unavailable on disk")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Documentary (MP4)" })).not.toBeInTheDocument();
+  });
+
+  it("disables render when preflight is blocked", async () => {
+    routedFetch([
+      [
+        "/api/projects/proj1/preflight",
+        () =>
+          jsonResponse({
+            ready: false,
+            blocking: ["Scene scene_01: Image file is missing."],
+            warnings: ["Scene scene_02 has no subtitle."],
+            scenes: [{ id: "scene_01", status: "MISSING_VISUAL", issues: ["Image file is missing."] }],
+          }),
+      ],
+      ["/api/projects/proj1/jobs", () => jsonResponse([])],
+      ["/api/projects/proj1", () => jsonResponse(project)],
+    ]);
+    render(<ProjectPage />);
+    expect(await screen.findByText("Blocked")).toBeInTheDocument();
+    expect(screen.getByText("Scene scene_01: Image file is missing.")).toBeInTheDocument();
+    expect(screen.getByText("Scene scene_02 has no subtitle.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Render" })).toBeDisabled();
   });
 
   it("shows a failed job's sanitized error", async () => {
@@ -88,7 +114,8 @@ describe("Project details page", () => {
       output_short: null,
     };
     routedFetch([
-      ["/api/projects/proj1/jobs", () => jsonResponse([failedJob])],
+      ["/api/projects/proj1/preflight", () => jsonResponse({ ready: true, blocking: [], warnings: [], scenes: [] })],
+    ["/api/projects/proj1/jobs", () => jsonResponse([failedJob])],
       ["/api/projects/proj1", () => jsonResponse(project)],
     ]);
     render(<ProjectPage />);

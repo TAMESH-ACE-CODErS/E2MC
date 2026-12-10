@@ -1,4 +1,13 @@
-import type { Job, Project, ProjectStatus } from "./types";
+import type {
+  Asset,
+  Job,
+  Preflight,
+  Project,
+  ProjectStatus,
+  SceneImportPreview,
+  SceneList,
+  Script,
+} from "./types";
 
 export const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -10,14 +19,10 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function send<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(`${API_BASE}${path}`, {
-      ...init,
-      headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
-      cache: "no-store",
-    });
+    response = await fetch(`${API_BASE}${path}`, { ...init, cache: "no-store" });
   } catch {
     throw new ApiError(0, "Cannot reach the E2MC API. Is the backend running on " + API_BASE + "?");
   }
@@ -35,6 +40,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
+function request<T>(path: string, init?: RequestInit): Promise<T> {
+  return send<T>(path, {
+    ...init,
+    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+  });
+}
+
 export const api = {
   listProjects: (status: ProjectStatus | "ALL" = "ACTIVE") =>
     request<Project[]>(`/api/projects?status=${status}`),
@@ -47,8 +59,56 @@ export const api = {
   submitRender: (id: string) => request<Job>(`/api/projects/${id}/render`, { method: "POST" }),
   getJob: (id: string) => request<Job>(`/api/jobs/${id}`),
   listJobs: (projectId: string) => request<Job[]>(`/api/projects/${projectId}/jobs`),
+
+  getScript: (projectId: string) => request<Script>(`/api/projects/${projectId}/script`),
+  saveScript: (projectId: string, payload: { title: string; content: string; status: string }) =>
+    request<Script>(`/api/projects/${projectId}/script`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  listScenes: (projectId: string) => request<SceneList>(`/api/projects/${projectId}/scenes`),
+  addScene: (projectId: string, payload: Record<string, unknown>) =>
+    request<SceneList>(`/api/projects/${projectId}/scenes`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateScene: (projectId: string, sceneId: string, payload: Record<string, unknown>) =>
+    request<SceneList>(`/api/projects/${projectId}/scenes/${sceneId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteScene: (projectId: string, sceneId: string) =>
+    request<SceneList>(`/api/projects/${projectId}/scenes/${sceneId}`, { method: "DELETE" }),
+  reorderScenes: (projectId: string, order: string[]) =>
+    request<SceneList>(`/api/projects/${projectId}/scenes/reorder`, {
+      method: "POST",
+      body: JSON.stringify({ order }),
+    }),
+  previewImport: (projectId: string, mode: string) =>
+    request<SceneImportPreview>(`/api/projects/${projectId}/scenes/import/preview`, {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    }),
+  applyImport: (projectId: string, mode: string) =>
+    request<SceneList>(`/api/projects/${projectId}/scenes/import`, {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    }),
+
+  uploadAsset: (projectId: string, file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return send<Asset>(`/api/projects/${projectId}/assets`, { method: "POST", body: form });
+  },
+  getPreflight: (projectId: string) => request<Preflight>(`/api/projects/${projectId}/preflight`),
 };
 
 export function mediaUrl(ref: string): string {
   return `${API_BASE}/media/${ref}`;
+}
+
+export function assetMediaRef(projectId: string, path: string): string | null {
+  const match = path.split(/[\\/]assets[\\/]/);
+  return match.length === 2 ? `${projectId}/assets/${match[1]}` : null;
 }

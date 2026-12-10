@@ -24,6 +24,8 @@ data/
 *.json.bak
 build/
 dist/
+*.spec
+E2MC.exe
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/

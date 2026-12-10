@@ -1,0 +1,494 @@
+"use client";
+
+import Link from "next/link";
+import { useParams } from "next/navigation";
+import { useCallback, useEffect, useState } from "react";
+
+import { Notice } from "@/components/Notice";
+import { ProjectNav } from "@/components/ProjectNav";
+import { Shell } from "@/components/Shell";
+import { api, ApiError, assetMediaRef, mediaUrl } from "@/lib/api";
+import { clearDraft, readDraft, useBeforeUnload, writeDraft } from "@/lib/drafts";
+import { formatDate } from "@/lib/format";
+import type { Project, SceneImportPreview, SceneInfo, SceneList } from "@/lib/types";
+
+interface SceneDraft {
+  title: string;
+  subtitle: string;
+  duration: string;
+  imageType: "generated" | "local";
+  seed: string;
+  imagePath: string;
+}
+
+function sceneToDraft(scene: SceneInfo): SceneDraft {
+  return {
+    title: scene.title ?? "",
+    subtitle: scene.subtitle ?? "",
+    duration: String(scene.duration_seconds),
+    imageType: scene.image?.type === "local" ? "local" : "generated",
+    seed: String(scene.image?.seed ?? 1),
+    imagePath: scene.image?.path ?? "",
+  };
+}
+
+export default function StoryboardPage() {
+  const { id } = useParams<{ id: string }>();
+  const [project, setProject] = useState<Project | null>(null);
+  const [data, setData] = useState<SceneList | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [draft, setDraft] = useState<SceneDraft>({
+    title: "",
+    subtitle: "",
+    duration: "6",
+    imageType: "generated",
+    seed: "1",
+    imagePath: "",
+  });
+  const [sceneDirty, setSceneDirty] = useState(false);
+  const [importMode, setImportMode] = useState<"append" | "replace">("append");
+  const [preview, setPreview] = useState<SceneImportPreview | null>(null);
+
+  useBeforeUnload(sceneDirty);
+
+  const sceneDraftKey = useCallback((sceneId: string) => `e2mc:draft:scene:${id}:${sceneId}`, [id]);
+
+  const applyScene = useCallback(
+    (scene: SceneInfo) => {
+      const base = sceneToDraft(scene);
+      const stored = readDraft<SceneDraft>(sceneDraftKey(scene.id));
+      if (stored && JSON.stringify(stored) !== JSON.stringify(base)) {
+        setDraft(stored);
+        setSceneDirty(true);
+        setNotice("Recovered unsaved scene draft.");
+      } else {
+        setDraft(base);
+        setSceneDirty(false);
+      }
+      setSelectedId(scene.id);
+    },
+    [sceneDraftKey],
+  );
+
+  const refresh = useCallback(
+    async (selectId?: string) => {
+      const [next, refreshedProject] = await Promise.all([api.listScenes(id), api.getProject(id)]);
+      setData(next);
+      setProject(refreshedProject);
+      const target = selectId ? next.scenes.find((s) => s.id === selectId) : undefined;
+      if (target) applyScene(target);
+      else if (!selectedId && next.scenes.length > 0) applyScene(next.scenes[0]);
+      else if (selectedId && !next.scenes.some((s) => s.id === selectedId) && next.scenes.length > 0)
+        applyScene(next.scenes[0]);
+      return next;
+    },
+    [id, selectedId, applyScene],
+  );
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [p, scenes] = await Promise.all([api.getProject(id), api.listScenes(id)]);
+      setProject(p);
+      setData(scenes);
+      if (scenes.scenes.length > 0) applyScene(scenes.scenes[0]);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to load storyboard.");
+    } finally {
+      setLoading(false);
+    }
+  }, [id, applyScene]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const selectedIndex = data?.scenes.findIndex((s) => s.id === selectedId) ?? -1;
+  const selected = selectedIndex >= 0 ? data?.scenes[selectedIndex] : undefined;
+
+  function updateDraft(patch: Partial<SceneDraft>) {
+    const next = { ...draft, ...patch };
+    setDraft(next);
+    setSceneDirty(true);
+    if (selectedId) writeDraft(sceneDraftKey(selectedId), next);
+  }
+
+  async function onSaveScene(event?: React.FormEvent) {
+    event?.preventDefault();
+    if (!selectedId || busy) return;
+    const durationValue = Number(draft.duration);
+    if (!Number.isFinite(durationValue) || durationValue <= 0) {
+      setError("Duration must be a positive number of seconds.");
+      return;
+    }
+    if (draft.imageType === "local" && !draft.imagePath) {
+      setError("Upload an image before saving a local visual.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const payload: Record<string, unknown> = {
+        title: draft.title,
+        subtitle: draft.subtitle,
+        duration_seconds: durationValue,
+      };
+      if (draft.imageType === "generated") payload.seed = Number(draft.seed) || 1;
+      else payload.image_path = draft.imagePath;
+      await api.updateScene(id, selectedId, payload);
+      clearDraft(sceneDraftKey(selectedId));
+      setSceneDirty(false);
+      setNotice("Scene saved.");
+      await refresh(selectedId);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to save scene.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onUploadImage(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || !selectedId) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const asset = await api.uploadAsset(id, file);
+      updateDraft({ imageType: "local", imagePath: asset.path });
+      setNotice(`Uploaded ${asset.filename}. Save the scene to apply it.`);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to upload image.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onAddScene() {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const next = await api.addScene(id, { duration_seconds: 6 });
+      await refresh(next.scenes[next.scenes.length - 1].id);
+      setNotice("Scene added.");
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to add scene.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onDeleteScene() {
+    if (!selectedId || busy) return;
+    if (!window.confirm(`Delete scene ${selectedIndex + 1}? This cannot be undone.`)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      clearDraft(sceneDraftKey(selectedId));
+      setSelectedId(null);
+      await api.deleteScene(id, selectedId);
+      await refresh();
+      setNotice("Scene deleted.");
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to delete scene.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onMove(index: number, direction: -1 | 1) {
+    if (!data || busy) return;
+    const target = index + direction;
+    if (target < 0 || target >= data.scenes.length) return;
+    const order = data.scenes.map((s) => s.id);
+    [order[index], order[target]] = [order[target], order[index]];
+    setBusy(true);
+    setError(null);
+    try {
+      setData(await api.reorderScenes(id, order));
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to reorder scenes.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onPreviewImport(mode: "append" | "replace") {
+    setImportMode(mode);
+    setError(null);
+    try {
+      setPreview(await api.previewImport(id, mode));
+    } catch (err) {
+      setPreview(null);
+      setError(err instanceof ApiError ? err.message : "Failed to preview import.");
+    }
+  }
+
+  async function onApplyImport() {
+    if (busy || !preview) return;
+    if (importMode === "replace" && !window.confirm("Replace all scenes with the script sections?")) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.applyImport(id, importMode);
+      setPreview(null);
+      setSelectedId(null);
+      await refresh();
+      setNotice(`Imported scenes from script (${importMode}).`);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to import scenes.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Shell>
+      <div className="breadcrumb">
+        <Link href="/">Projects</Link> / <Link href={`/projects/${id}`}>{project?.name ?? "Project"}</Link> /
+        Storyboard
+      </div>
+      <div className="page-head">
+        <div>
+          <h1>Storyboard</h1>
+          <p className="page-sub">
+            {data ? `${data.scenes.length} scenes · ${data.total_duration_seconds}s total` : "Scene plan"}
+            {data ? ` · short source: ${data.short_source_scene_id}` : ""}
+            {project ? ` · updated ${formatDate(project.updated_at)}` : ""}
+          </p>
+        </div>
+        <div className="row-actions">
+          <select
+            className="input"
+            style={{ width: 130 }}
+            value={importMode}
+            onChange={(e) => setImportMode(e.target.value as "append" | "replace")}
+            aria-label="Import mode"
+          >
+            <option value="append">Append</option>
+            <option value="replace">Replace</option>
+          </select>
+          <button className="btn" onClick={() => void onPreviewImport(importMode)} disabled={busy}>
+            Import from script
+          </button>
+        </div>
+      </div>
+      <ProjectNav projectId={id} />
+
+      {notice && <Notice message={notice} onDismiss={() => setNotice(null)} />}
+      {error && (
+        <div className="error-banner" role="alert">
+          <span>{error}</span>
+          <button className="btn btn-sm btn-ghost" onClick={() => void load()}>
+            Retry
+          </button>
+        </div>
+      )}
+
+      {loading && !data && <div className="loading">Loading storyboard…</div>}
+
+      {data && (
+        <div className="studio">
+          <aside className="panel scene-list" aria-label="Scene list">
+            <div className="panel-title">
+              <h2>Scenes</h2>
+              <button className="btn btn-sm" onClick={onAddScene} disabled={busy}>
+                + Add
+              </button>
+            </div>
+            <ol>
+              {data.scenes.map((scene, index) => (
+                <li key={scene.id} className={scene.id === selectedId ? "scene-item selected" : "scene-item"}>
+                  <button className="scene-select" onClick={() => applyScene(scene)}>
+                    <span className="scene-number">{index + 1}</span>
+                    <span className="scene-label">
+                      <span className="scene-name">{scene.title || `Scene ${index + 1}`}</span>
+                      <span className="scene-sub">{scene.subtitle || "No subtitle"}</span>
+                    </span>
+                    <span className="scene-duration">{scene.duration_seconds}s</span>
+                  </button>
+                  <div className="scene-move">
+                    <button
+                      className="btn btn-sm btn-ghost"
+                      aria-label={`Move scene ${index + 1} up`}
+                      disabled={index === 0 || busy}
+                      onClick={() => void onMove(index, -1)}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      className="btn btn-sm btn-ghost"
+                      aria-label={`Move scene ${index + 1} down`}
+                      disabled={index === data.scenes.length - 1 || busy}
+                      onClick={() => void onMove(index, 1)}
+                    >
+                      ↓
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ol>
+          </aside>
+
+          <section className="panel scene-editor">
+            {selected ? (
+              <form onSubmit={onSaveScene}>
+                <div className="panel-title">
+                  <h2>Scene {selectedIndex + 1}</h2>
+                  <div className="row-actions">
+                    <button type="button" className="btn btn-sm btn-danger" onClick={onDeleteScene} disabled={busy}>
+                      Delete
+                    </button>
+                    <button type="submit" className="btn btn-sm btn-primary" disabled={busy || !sceneDirty}>
+                      {busy ? "Saving…" : sceneDirty ? "Save scene" : "Saved"}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="form-grid">
+                  <div className="field">
+                    <label htmlFor="scene-title">Title</label>
+                    <input
+                      id="scene-title"
+                      className="input"
+                      value={draft.title}
+                      onChange={(e) => updateDraft({ title: e.target.value })}
+                      placeholder="Opening"
+                      maxLength={200}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="scene-duration">Duration (seconds)</label>
+                    <input
+                      id="scene-duration"
+                      className="input"
+                      type="number"
+                      min="0.5"
+                      step="0.5"
+                      value={draft.duration}
+                      onChange={(e) => updateDraft({ duration: e.target.value })}
+                    />
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label htmlFor="scene-subtitle">Subtitle / narration</label>
+                  <textarea
+                    id="scene-subtitle"
+                    className="textarea"
+                    rows={3}
+                    value={draft.subtitle}
+                    onChange={(e) => updateDraft({ subtitle: e.target.value })}
+                    placeholder="Text burned into the video"
+                  />
+                </div>
+
+                <div className="form-grid">
+                  <div className="field">
+                    <label htmlFor="scene-image-type">Image source</label>
+                    <select
+                      id="scene-image-type"
+                      className="input"
+                      value={draft.imageType}
+                      onChange={(e) => updateDraft({ imageType: e.target.value as "generated" | "local" })}
+                    >
+                      <option value="generated">Generated</option>
+                      <option value="local">Local file</option>
+                    </select>
+                  </div>
+                  {draft.imageType === "generated" ? (
+                    <div className="field">
+                      <label htmlFor="scene-seed">Visual seed</label>
+                      <input
+                        id="scene-seed"
+                        className="input"
+                        type="number"
+                        value={draft.seed}
+                        onChange={(e) => updateDraft({ seed: e.target.value })}
+                      />
+                    </div>
+                  ) : (
+                    <div className="field">
+                      <label htmlFor="scene-image-upload">Local image</label>
+                      {assetMediaRef(id, draft.imagePath) && (
+                        <div className="asset-preview">
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img src={mediaUrl(assetMediaRef(id, draft.imagePath) as string)} alt="Assigned scene visual" />
+                        </div>
+                      )}
+                      <input
+                        id="scene-image-upload"
+                        className="input"
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        onChange={onUploadImage}
+                        disabled={busy}
+                      />
+                      {draft.imagePath && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost btn-danger"
+                          onClick={() => updateDraft({ imagePath: "" })}
+                        >
+                          Remove image (use generated visual)
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <p className="notice" style={{ marginTop: 12 }}>
+                  Starts at {selected.start_seconds}s. The documentary and short durations update automatically.
+                </p>
+              </form>
+            ) : (
+              <div className="empty">
+                <div className="empty-title">No scene selected</div>
+                <p>Select a scene from the list or add a new one.</p>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {preview && (
+        <section className="panel" style={{ marginTop: 16 }}>
+          <div className="panel-title">
+            <h2>Import preview ({preview.mode})</h2>
+            <button className="btn btn-sm btn-ghost" onClick={() => setPreview(null)}>
+              Cancel
+            </button>
+          </div>
+          <p className="notice" style={{ marginBottom: 10 }}>
+            {preview.scenes.length} scenes · {preview.total_duration_seconds}s total. Nothing is applied until you
+            confirm.
+          </p>
+          <div className="list">
+            {preview.scenes.map((scene, index) => (
+              <div className="row" key={scene.id + index}>
+                <div className="row-main">
+                  <div className="row-title">
+                    {index + 1}. {scene.title || scene.id}
+                  </div>
+                  <div className="row-meta">{scene.subtitle || "No subtitle"}</div>
+                </div>
+                <span className="scene-duration">{scene.duration_seconds}s</span>
+              </div>
+            ))}
+          </div>
+          <div style={{ marginTop: 12 }}>
+            <button className="btn btn-primary" onClick={() => void onApplyImport()} disabled={busy}>
+              {busy ? "Applying…" : `Apply ${preview.mode} import`}
+            </button>
+          </div>
+        </section>
+      )}
+    </Shell>
+  );
+}

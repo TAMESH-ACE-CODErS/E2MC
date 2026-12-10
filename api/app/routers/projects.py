@@ -1,8 +1,6 @@
 """Project management endpoints."""
 
 import json
-from datetime import datetime, timezone
-from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
@@ -17,10 +15,6 @@ router = APIRouter(prefix="/api/projects", tags=["projects"])
 
 VALID_STATUSES = ("ACTIVE", "ARCHIVED")
 ACTIVE_JOB_STATUSES = ("QUEUED", "RUNNING")
-
-
-def _now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _default_document() -> dict:

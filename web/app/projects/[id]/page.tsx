@@ -5,11 +5,12 @@ import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 
 import { Notice } from "@/components/Notice";
+import { ProjectNav } from "@/components/ProjectNav";
 import { Shell } from "@/components/Shell";
 import { StatusChip } from "@/components/StatusChip";
 import { api, ApiError, mediaUrl } from "@/lib/api";
 import { formatDate } from "@/lib/format";
-import type { Job, Project } from "@/lib/types";
+import type { Job, Preflight, Project } from "@/lib/types";
 
 const ACTIVE_JOB_STATUSES = ["QUEUED", "RUNNING"];
 
@@ -38,6 +39,7 @@ export default function ProjectPage() {
   const [renaming, setRenaming] = useState(false);
   const [rendering, setRendering] = useState(false);
   const [mediaStatus, setMediaStatus] = useState<Record<string, boolean>>({});
+  const [preflight, setPreflight] = useState<Preflight | null>(null);
 
   const loadProject = useCallback(async () => {
     try {
@@ -64,10 +66,25 @@ export default function ProjectPage() {
     }
   }, [id]);
 
+  const loadPreflight = useCallback(async () => {
+    try {
+      const data = await api.getPreflight(id);
+      setPreflight({
+        ready: Boolean(data?.ready),
+        blocking: Array.isArray(data?.blocking) ? data.blocking : [],
+        warnings: Array.isArray(data?.warnings) ? data.warnings : [],
+        scenes: Array.isArray(data?.scenes) ? data.scenes : [],
+      });
+    } catch {
+      /* preflight is advisory in the UI; the backend still validates submission */
+    }
+  }, [id]);
+
   useEffect(() => {
     void loadProject();
     void loadJobs();
-  }, [loadProject, loadJobs]);
+    void loadPreflight();
+  }, [loadProject, loadJobs, loadPreflight]);
 
   const hasActiveJob = jobs.some((job) => ACTIVE_JOB_STATUSES.includes(job.status));
 
@@ -138,6 +155,7 @@ export default function ProjectPage() {
       setProject(updated);
       setDocumentDraft(JSON.stringify(updated.document, null, 2));
       setNotice("Storyboard saved.");
+      void loadPreflight();
     } catch (err) {
       if (err instanceof SyntaxError) {
         setDocumentError("Storyboard is not valid JSON: " + err.message);
@@ -242,6 +260,7 @@ export default function ProjectPage() {
           </button>
         </div>
       )}
+      <ProjectNav projectId={id} />
 
       {project && (
         <div className="detail-grid">
@@ -337,8 +356,14 @@ export default function ProjectPage() {
                 <button
                   className="btn btn-primary btn-sm"
                   onClick={onRender}
-                  disabled={rendering || hasActiveJob || project.status !== "ACTIVE"}
-                  title={project.status !== "ACTIVE" ? "Archived projects cannot render" : undefined}
+                  disabled={rendering || hasActiveJob || project.status !== "ACTIVE" || (preflight !== null && !preflight.ready)}
+                  title={
+                    project.status !== "ACTIVE"
+                      ? "Archived projects cannot render"
+                      : preflight !== null && !preflight.ready
+                        ? "Resolve the blocking preflight issues first"
+                        : undefined
+                  }
                 >
                   {hasActiveJob ? "Rendering…" : rendering ? "Submitting…" : "Render"}
                 </button>
@@ -348,6 +373,62 @@ export default function ProjectPage() {
                 <p className="notice" style={{ marginBottom: 10 }}>
                   This project is archived. Restore it to submit new renders.
                 </p>
+              )}
+
+              <div className="meta-grid">
+                <div>
+                  <div className="meta-label">Outputs</div>
+                  <div className="meta-value">Documentary + Short</div>
+                </div>
+                <div>
+                  <div className="meta-label">Audio</div>
+                  <div className="meta-value">Generated (offline)</div>
+                </div>
+                <div>
+                  <div className="meta-label">Subtitles</div>
+                  <div className="meta-value">
+                    {(project.document as { scenes?: Array<{ subtitle?: string }> })?.scenes?.filter(
+                      (s) => (s.subtitle ?? "").trim(),
+                    ).length ?? 0}{" "}
+                    scenes
+                  </div>
+                </div>
+                <div>
+                  <div className="meta-label">Duration</div>
+                  <div className="meta-value">
+                    {(project.document as { documentary?: { duration_seconds?: number } })?.documentary
+                      ?.duration_seconds ?? 0}
+                    s
+                  </div>
+                </div>
+              </div>
+
+              {preflight && (
+                <div className="preflight" aria-live="polite">
+                  <div className="preflight-head">
+                    <span className={`chip chip-${preflight.ready ? "completed" : "failed"}`}>
+                      {preflight.ready ? "Ready" : "Blocked"}
+                    </span>
+                    <span className="row-meta">
+                      {preflight.scenes.filter((s) => s.status === "READY").length}/{preflight.scenes.length} scenes
+                      ready
+                    </span>
+                  </div>
+                  {preflight.blocking.length > 0 && (
+                    <ul className="preflight-list preflight-blocking">
+                      {preflight.blocking.map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {preflight.warnings.length > 0 && (
+                    <ul className="preflight-list preflight-warning">
+                      {preflight.warnings.map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
               )}
 
               {jobs.length === 0 && <p className="notice">No render jobs yet. Submit one to produce the videos.</p>}
@@ -363,6 +444,13 @@ export default function ProjectPage() {
                       {formatDate(job.created_at)}
                       {job.finished_at ? ` → ${formatDate(job.finished_at)}` : ""}
                     </div>
+                    {job.config && (
+                      <div className="row-meta">
+                        {job.config.scene_count} scenes · {job.config.total_duration_seconds}s · audio{" "}
+                        {job.config.audio_source}
+                        {job.config.subtitles ? " · subtitles" : ""}
+                      </div>
+                    )}
                     {job.error && <div className="job-error">{job.error}</div>}
                     {(job.output_documentary || job.output_short) && (
                       <div className="job-outputs">

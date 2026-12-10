@@ -1,7 +1,7 @@
 # AGENTS.md — E2MC Engineering Rules
 
 ## Mission
-E2MC (Erster Mond Management Console). Stage 0 (media engine) is frozen; Stage 1 builds the Creative Studio.
+E2MC (Erster Mond Management Console). Stage 0 (media engine) is frozen; the Creative Studio (Stages 1-3) is implemented.
 
 ## Permanent rules
 1. Working software > extensive documentation. Docs follow code, not the other way around.
@@ -17,12 +17,13 @@ E2MC (Erster Mond Management Console). Stage 0 (media engine) is frozen; Stage 1
 
 ## Stage gates
 - Stage 0 acceptance: `STAGE_0_BUILD_PROMPT.md` (frozen).
-- Stage 1 scope: Creative Studio foundation only (projects, render integration, jobs, UI). Script/Storyboard studio, Production and Exports areas come later.
-- No Stage 2+ features (CRM, billing, multi-tenancy, RBAC, admin, AI orchestration) without explicit approval.
+- Stages 1-3 are implemented: Creative Studio, Script & Storyboard Studio, Production Studio foundation.
+- Next stages (asset library, render profiles, AI assistance, business operations, multi-user) require explicit approval.
 
 ## Stack
 - Python 3.11+; FastAPI + SQLAlchemy + SQLite for the API; Next.js + React + TypeScript in `web/`.
 - Keep `e2mc/` as the only rendering implementation; the API wraps it.
+- Dependencies: `requirements.txt` (engine) and `api/requirements.txt` (service).
 - Tests: pytest. Run `.venv\Scripts\python.exe -m pytest tests api/tests -q`.
 - CLI entry: `python -m e2mc <document.json>`.
 - API: `.venv\Scripts\python.exe -m uvicorn api.app.main:app --port 8000`; Web: `cd web; npm run dev`.

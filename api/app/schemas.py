@@ -41,6 +41,14 @@ class ProjectOut(BaseModel):
         return _utc_iso(value)
 
 
+class JobConfigOut(BaseModel):
+    outputs: list[str]
+    scene_count: int
+    total_duration_seconds: float
+    audio_source: str
+    subtitles: bool
+
+
 class JobOut(BaseModel):
     id: str
     project_id: str
@@ -48,6 +56,7 @@ class JobOut(BaseModel):
     error: Optional[str] = None
     output_documentary: Optional[str] = None
     output_short: Optional[str] = None
+    config: Optional[JobConfigOut] = None
     created_at: datetime
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
@@ -55,3 +64,92 @@ class JobOut(BaseModel):
     @field_serializer("created_at", "started_at", "finished_at")
     def _serialize_times(self, value: Optional[datetime]) -> Optional[str]:
         return _utc_iso(value)
+
+
+class PreflightSceneOut(BaseModel):
+    id: str
+    status: str
+    issues: list[str]
+
+
+class PreflightOut(BaseModel):
+    ready: bool
+    blocking: list[str]
+    warnings: list[str]
+    scenes: list[PreflightSceneOut]
+
+
+class AssetOut(BaseModel):
+    filename: str
+    path: str
+    media_ref: str
+    size_bytes: int
+
+
+SCRIPT_STATUSES = ("DRAFT", "IN_REVIEW", "APPROVED")
+
+
+class ScriptUpdate(BaseModel):
+    title: str = Field(default="", max_length=200)
+    content: str = Field(default="", max_length=1_000_000)
+    status: str = "DRAFT"
+
+
+class ScriptOut(BaseModel):
+    id: str
+    project_id: str
+    title: str
+    content: str
+    status: str
+    word_count: int
+    estimated_duration_seconds: float
+    created_at: datetime
+    updated_at: datetime
+
+    @field_serializer("created_at", "updated_at")
+    def _serialize_times(self, value: datetime) -> str:
+        return _utc_iso(value)
+
+
+class SceneOut(BaseModel):
+    id: str
+    title: Optional[str] = None
+    subtitle: Optional[str] = None
+    duration_seconds: float
+    image: dict[str, Any]
+    start_seconds: float = 0.0
+
+
+class SceneListOut(BaseModel):
+    scenes: list[SceneOut]
+    total_duration_seconds: float
+    short_source_scene_id: str
+
+
+class SceneCreate(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=200)
+    subtitle: Optional[str] = Field(default=None, max_length=5000)
+    duration_seconds: float = Field(default=6.0, gt=0, le=3600)
+    seed: Optional[int] = None
+
+
+class SceneUpdate(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=200)
+    subtitle: Optional[str] = Field(default=None, max_length=5000)
+    duration_seconds: Optional[float] = Field(default=None, gt=0, le=3600)
+    seed: Optional[int] = None
+    image_path: Optional[str] = Field(default=None, max_length=1000)
+
+
+class SceneReorder(BaseModel):
+    order: list[str]
+
+
+class SceneImportRequest(BaseModel):
+    mode: str = Field(default="append", pattern="^(append|replace)$")
+
+
+class SceneImportPreview(BaseModel):
+    mode: str
+    scenes: list[SceneOut]
+    total_duration_seconds: float

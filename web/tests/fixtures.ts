@@ -39,6 +39,13 @@ export const completedJob: Job = {
   error: null,
   output_documentary: "proj1/exports/documentary_60s.mp4",
   output_short: "proj1/exports/short_vertical.mp4",
+  config: {
+    outputs: ["documentary_60s.mp4", "short_vertical.mp4"],
+    scene_count: 5,
+    total_duration_seconds: 60,
+    audio_source: "generated",
+    subtitles: true,
+  },
   created_at: "2026-12-09T10:05:00Z",
   started_at: "2026-12-09T10:05:01Z",
   finished_at: "2026-12-09T10:06:00Z",

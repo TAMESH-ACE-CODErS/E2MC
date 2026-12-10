@@ -12,6 +12,14 @@ export interface Project {
 
 export type JobStatus = "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
 
+export interface JobConfig {
+  outputs: string[];
+  scene_count: number;
+  total_duration_seconds: number;
+  audio_source: string;
+  subtitles: boolean;
+}
+
 export interface Job {
   id: string;
   project_id: string;
@@ -19,9 +27,30 @@ export interface Job {
   error: string | null;
   output_documentary: string | null;
   output_short: string | null;
+  config: JobConfig | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
+}
+
+export interface Asset {
+  filename: string;
+  path: string;
+  media_ref: string;
+  size_bytes: number;
+}
+
+export interface PreflightScene {
+  id: string;
+  status: "READY" | "MISSING_VISUAL" | "INVALID_CONFIGURATION";
+  issues: string[];
+}
+
+export interface Preflight {
+  ready: boolean;
+  blocking: string[];
+  warnings: string[];
+  scenes: PreflightScene[];
 }
 
 export interface StoryboardDocument {
@@ -37,4 +66,39 @@ export interface StoryboardDocument {
   };
   audio: { source: string; duration_seconds: number };
   scenes: Array<{ id: string; duration_seconds: number; subtitle?: string | null }>;
+}
+
+export type ScriptStatus = "DRAFT" | "IN_REVIEW" | "APPROVED";
+
+export interface Script {
+  id: string;
+  project_id: string;
+  title: string;
+  content: string;
+  status: ScriptStatus;
+  word_count: number;
+  estimated_duration_seconds: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SceneInfo {
+  id: string;
+  title: string | null;
+  subtitle: string | null;
+  duration_seconds: number;
+  image: { type?: string; width?: number; height?: number; seed?: number; path?: string };
+  start_seconds: number;
+}
+
+export interface SceneList {
+  scenes: SceneInfo[];
+  total_duration_seconds: number;
+  short_source_scene_id: string;
+}
+
+export interface SceneImportPreview {
+  mode: string;
+  scenes: SceneInfo[];
+  total_duration_seconds: number;
 }

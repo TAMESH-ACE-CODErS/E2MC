@@ -2,13 +2,13 @@
 
 **Erster Mond Management Console** — a lightweight, AI-powered operating platform for creative production and business operations, built by Erster Mond.
 
-> **Current development status: Stage 1 — Creative Studio foundation (in development). Stage 0 is frozen.**
+> **Current development status: Stage 3 — Production Studio foundation (implemented). Stages 0–2 are accepted.**
 
 ## Vision
 
 E2MC is planned to become a unified operating platform for creative production and business operations: creative operations, business operations, and shared platform capabilities such as AI-assisted workflows, orchestration, notifications and integrations.
 
-Stage 0 proved the core promise: **turn a structured storyboard into two usable, verified videos.** Stage 1 begins the Creative Studio: a web application for managing projects and rendering them through the Stage 0 engine.
+Stage 0 proved the core promise: **turn a structured storyboard into two usable, verified videos.** Later stages build the Creative Studio around it: project management, scripting, storyboard editing and production setup.
 
 ## What actually works today
 
@@ -28,12 +28,23 @@ Stage 0 proved the core promise: **turn a structured storyboard into two usable,
 - Media delivery of rendered MP4s via `/media`.
 - Next.js dark-first UI: projects list and project detail with storyboard editor, render controls and job status.
 
-## Planned capabilities (Stages 1–4, not yet implemented)
+### Stage 2 Script & Storyboard Studio
+- Script entity per project with title, status, live word count and estimated narration duration, plus draft recovery.
+- Structured scene management: add, edit, reorder, delete (with safeguards), import from script with preview (append/replace).
+- All scene mutations preserve the Stage 0 storyboard invariants.
 
-- Script & Storyboard studio, Production pipeline, Exports area.
+### Stage 3 Production Studio foundation
+- Local image upload per project (validated format, size, dimensions; atomic storage under `data/projects/<id>/assets/`).
+- Scene visual assignment with preview, replacement and removal; generated-visual fallback preserved.
+- Production preflight derived from real render requirements: blocking errors and non-blocking warnings, shown in the UI and enforced by the backend on submission.
+- Job configuration snapshot persisted with each job (outputs, scene count, duration, audio source, subtitles) and shown in job history.
+
+## Planned capabilities (later stages, not yet implemented)
+
+- Asset library, render profiles, audio/voice production, subtitle controls.
+- AI-assisted script and storyboard workflows, multi-model orchestration.
 - Business Operations: clients, leads, tasks, documents, reports.
-- Stage 3: unified automation, AI orchestration, agents, integrations, analytics.
-- Stage 4: commercial platform: multi-tenant, billing, self-hosting.
+- Commercial platform: multi-tenant, billing, self-hosting.
 
 These are **planned**, not available.
 
@@ -50,15 +61,21 @@ These are **planned**, not available.
 ### Windows (PowerShell)
 ```powershell
 py -3.11 -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt
-.venv\Scripts\python.exe -m pip install fastapi uvicorn sqlalchemy httpx
+.venv\Scripts\python.exe -m pip install -r requirements.txt -r api/requirements.txt
 cd web
 npm install
 ```
 
-`requirements.txt` installs the Python dependencies plus the FFmpeg binary via `static-ffmpeg`. A standalone FFmpeg installation is also supported (for example `winget install --id ffmpeg --accept-source-agreements --disable-interactivity -e`), provided `ffmpeg` and `ffprobe` are on `PATH`.
+`requirements.txt` covers the Stage 0 media engine (including the FFmpeg binary via `static-ffmpeg`); `api/requirements.txt` covers the FastAPI service and its test tooling. A standalone FFmpeg installation is also supported (for example `winget install --id ffmpeg --accept-source-agreements --disable-interactivity -e`), provided `ffmpeg` and `ffprobe` are on `PATH`.
 
 ## Running
+
+One-tap launcher (Windows) — starts backend and frontend together, opens the browser, and stops both on exit:
+```powershell
+.\E2MC.cmd          # or double-click it / E2MC.exe
+```
+
+Or run the services separately.
 
 Backend (port 8000):
 ```powershell
@@ -74,7 +91,9 @@ npm run dev
 
 Then open http://localhost:3000.
 
-Configuration is environment-based: `E2MC_DATA_DIR` (default `data/`), `E2MC_DATABASE_URL` (default SQLite in the data dir), `E2MC_CORS_ORIGINS`, and `NEXT_PUBLIC_API_URL` for the frontend.
+Configuration is environment-based: `E2MC_DATA_DIR` (default `data/`), `E2MC_DATABASE_URL` (default SQLite in the data dir), `E2MC_CORS_ORIGINS`, `E2MC_MAX_REQUEST_BYTES` (default `12582912`, i.e. 12 MiB; covers the 10 MB per-file asset limit plus multipart overhead), and `NEXT_PUBLIC_API_URL` for the frontend.
+
+Request bodies are limited to the configured global maximum (HTTP 413 when exceeded). The limit is enforced on the declared `Content-Length` when present and on the actual received body bytes. The request body is buffered up to the configured limit before the application is invoked: requests within the limit are delivered to the app; oversized or incomplete requests are rejected with 413 and the app is not invoked. Asset uploads are additionally limited to 10 MB per file by the upload validator. A rejected streamed request may cause the server to close the connection because the body is not fully consumed.
 
 ## CLI usage
 ```powershell
@@ -91,7 +110,9 @@ python -m e2mc examples/sample_doc.json
 ```
 E2MC/
 ├── e2mc/          # Stage 0 media engine (CLI)
-├── api/           # FastAPI backend (projects, jobs, media)
+├── api/           # FastAPI backend (projects, scripts, scenes, assets, production, jobs)
+│   ├── app/
+│   └── tests/
 ├── web/           # Next.js Creative Studio UI
 ├── examples/      # Sample storyboard
 ├── tests/         # Stage 0 engine tests

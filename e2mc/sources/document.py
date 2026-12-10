@@ -1,6 +1,7 @@
 """Storyboard / document input model and validation (Stage 0)."""
 
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,10 +15,19 @@ DOCUMENTARY_SIZE = (1920, 1080)
 SHORT_SIZE = (1080, 1920)
 # Scene ids become parts of render file names, so they must be filesystem-safe.
 SCENE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# Generous limits: ~90 minutes of scenes, long-form narration text.
+MAX_SCENES = 1000
+MAX_SUBTITLE_CHARS = 5000
+MAX_SCENE_TITLE_CHARS = 200
 
 
 def _is_positive_number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
 
 
 @dataclass(frozen=True)
@@ -166,6 +176,8 @@ def _validate_document(raw) -> Document:
     scenes_raw = raw.get("scenes")
     if not isinstance(scenes_raw, list) or len(scenes_raw) == 0:
         _fail("Document requires a non-empty 'scenes' array.")
+    if len(scenes_raw) > MAX_SCENES:
+        _fail(f"Document has too many scenes ({len(scenes_raw)}); the limit is {MAX_SCENES}.")
     scenes: List[Scene] = []
     seen_ids = set()
     total = 0.0
@@ -185,8 +197,15 @@ def _validate_document(raw) -> Document:
             _fail(f"Scene {sid!r} requires positive 'duration_seconds'.")
         image = _validate_image(s.get("image"))
         subtitle = s.get("subtitle")
-        if subtitle is not None and not isinstance(subtitle, str):
-            _fail(f"Scene {sid!r} subtitle must be a string.")
+        if subtitle is not None:
+            if not isinstance(subtitle, str):
+                _fail(f"Scene {sid!r} subtitle must be a string.")
+            if len(subtitle) > MAX_SUBTITLE_CHARS:
+                _fail(f"Scene {sid!r} subtitle exceeds {MAX_SUBTITLE_CHARS} characters.")
+        scene_title = s.get("title")
+        if scene_title is not None:
+            if not isinstance(scene_title, str) or len(scene_title) > MAX_SCENE_TITLE_CHARS:
+                _fail(f"Scene {sid!r} title must be a string of at most {MAX_SCENE_TITLE_CHARS} characters.")
         scenes.append(Scene(id=sid, duration_seconds=float(dur), image=image, subtitle=subtitle))
         total += float(dur)
 

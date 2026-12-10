@@ -145,6 +145,43 @@ def test_load_unsafe_scene_id_raises(tmp_path, bad_id):
         document_model.load_document(str(p))
 
 
+def test_load_oversized_subtitle_raises(tmp_path):
+    doc = _base_doc()
+    doc["scenes"][0]["subtitle"] = "x" * (document_model.MAX_SUBTITLE_CHARS + 1)
+    p = tmp_path / "doc.json"
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(DocumentError):
+        document_model.load_document(str(p))
+
+
+def test_load_too_many_scenes_raises(tmp_path):
+    doc = _base_doc()
+    scene = doc["scenes"][0]
+    doc["scenes"] = [dict(scene, id=f"s{i}") for i in range(document_model.MAX_SCENES + 1)]
+    p = tmp_path / "doc.json"
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(DocumentError):
+        document_model.load_document(str(p))
+
+
+def test_load_infinite_duration_raises(tmp_path):
+    doc = _base_doc()
+    doc["documentary"]["duration_seconds"] = float("inf")
+    p = tmp_path / "doc.json"
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(DocumentError):
+        document_model.load_document(str(p))
+
+
+def test_load_oversized_scene_title_raises(tmp_path):
+    doc = _base_doc()
+    doc["scenes"][0]["title"] = "t" * (document_model.MAX_SCENE_TITLE_CHARS + 1)
+    p = tmp_path / "doc.json"
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(DocumentError):
+        document_model.load_document(str(p))
+
+
 @pytest.mark.parametrize("good_id", ["scene_01", "Scene-2", "a", "a" * 64, "SCENE123"])
 def test_load_safe_scene_ids_accepted(tmp_path, good_id):
     doc = _base_doc()

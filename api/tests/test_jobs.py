@@ -106,6 +106,23 @@ def test_submit_render_completes(client, project, monkeypatch):
     assert job["started_at"] and job["finished_at"]
 
 
+def test_job_configuration_is_persisted(client, project, monkeypatch):
+    _fake_renderer(monkeypatch)
+    submitted = client.post(f"/api/projects/{project['id']}/render").json()
+    config = submitted["config"]
+    assert config == {
+        "outputs": ["documentary_60s.mp4", "short_vertical.mp4"],
+        "scene_count": 5,
+        "total_duration_seconds": 60.0,
+        "audio_source": "generated",
+        "subtitles": True,
+    }
+    history = client.get(f"/api/jobs/{submitted['id']}").json()
+    assert history["config"] == config
+    listed = client.get(f"/api/projects/{project['id']}/jobs").json()
+    assert listed[0]["config"] == config
+
+
 def test_render_failure_is_recorded(client, project, monkeypatch):
     _fake_renderer(monkeypatch, error=RuntimeError("ffmpeg exploded"))
     resp = client.post(f"/api/projects/{project['id']}/render")
@@ -122,6 +139,15 @@ def test_idempotency_key_dedupes(client, project, monkeypatch):
     assert first.status_code == 202
     assert second.status_code == 200
     assert first.json()["id"] == second.json()["id"]
+
+
+def test_idempotency_key_cannot_cross_projects(client, project, monkeypatch):
+    _fake_renderer(monkeypatch)
+    other = client.post("/api/projects", json={"name": "Other"}).json()
+    headers = {"Idempotency-Key": "shared-key"}
+    assert client.post(f"/api/projects/{project['id']}/render", headers=headers).status_code == 202
+    resp = client.post(f"/api/projects/{other['id']}/render", headers=headers)
+    assert resp.status_code == 422
 
 
 def test_active_job_dedupes_without_key(client, project, monkeypatch):
@@ -175,6 +201,32 @@ def test_running_job_recovered_on_startup(settings, monkeypatch):
 
 def test_unknown_job_404(client):
     assert client.get("/api/jobs/nope").status_code == 404
+
+
+def test_legacy_absolute_output_paths_are_normalized(settings):
+    engine = build_engine(settings)
+    Base.metadata.create_all(engine)
+    factory = build_session_factory(engine)
+    with factory() as session:
+        project = Project(name="legacy", document_json="{}")
+        session.add(project)
+        session.commit()
+        absolute = settings.projects_dir / project.id / "exports"
+        job = Job(
+            project_id=project.id,
+            status="COMPLETED",
+            output_documentary=str(absolute / "documentary_60s.mp4"),
+            output_short=str(absolute / "short_vertical.mp4"),
+        )
+        session.add(job)
+        session.commit()
+        job_id, project_id = job.id, project.id
+
+    app = create_app(settings)
+    with TestClient(app) as client:
+        data = client.get(f"/api/jobs/{job_id}").json()
+        assert data["output_documentary"] == f"{project_id}/exports/documentary_60s.mp4"
+        assert data["output_short"] == f"{project_id}/exports/short_vertical.mp4"
 
 
 def test_list_project_jobs(client, project, monkeypatch):
