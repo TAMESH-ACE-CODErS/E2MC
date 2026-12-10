@@ -6,10 +6,10 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
 
 from .config import Settings, get_settings
 from .db import Base, build_engine, build_session_factory
+from .media import router as media_router
 from .middleware import OriginGuardMiddleware, RequestSizeLimitMiddleware
 from .routers import assets, jobs, production, projects, scenes, scripts
 from .services.job_worker import JobWorker
@@ -64,7 +64,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(scenes.router)
     app.include_router(assets.router)
     app.include_router(production.router)
-    app.mount("/media", StaticFiles(directory=settings.projects_dir), name="media")
+    app.include_router(media_router)
 
     @app.get("/api/health")
     def health():

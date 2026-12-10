@@ -225,6 +225,31 @@ def test_delete_asset_blocked_during_active_render(client, project, monkeypatch)
     assert Path(asset["path"]).is_file()
 
 
+def test_media_route_confined_to_assets_and_exports(client, project, settings):
+    project_dir = settings.projects_dir / project["id"]
+    (project_dir / "work").mkdir(parents=True, exist_ok=True)
+    (project_dir / "work" / "clip.mp4").write_bytes(b"secret")
+    (project_dir / "storyboard.json").write_text("{}", encoding="utf-8")
+    asset = _upload(client, project["id"]).json()
+    exports = project_dir / "exports" / "job1"
+    exports.mkdir(parents=True, exist_ok=True)
+    (exports / "documentary_60s.mp4").write_bytes(b"video-bytes")
+
+    assert client.get(f"/media/{project['id']}/assets/{asset['filename']}").status_code == 200
+    assert client.get(f"/media/{project['id']}/exports/job1/documentary_60s.mp4").status_code == 200
+    assert client.head(f"/media/{project['id']}/exports/job1/documentary_60s.mp4").status_code == 200
+    partial = client.get(
+        f"/media/{project['id']}/exports/job1/documentary_60s.mp4",
+        headers={"Range": "bytes=0-4"},
+    )
+    assert partial.status_code == 206
+    assert partial.content == b"video"
+    assert client.get(f"/media/{project['id']}/work/clip.mp4").status_code == 404
+    assert client.get(f"/media/{project['id']}/storyboard.json").status_code == 404
+    assert client.get(f"/media/{project['id']}/exports/../storyboard.json").status_code == 404
+    assert client.get("/media/..%2F..%2Fsecrets/assets/x.png").status_code == 404
+
+
 def test_delete_unreconciled_legacy_asset_assigned_by_path_blocked(client, project, settings):
     """Stage 4.5 C1: a legacy file assigned by path before any asset listing
     (so never reconciled) must still be deletion-protected."""

@@ -115,7 +115,7 @@ class JobWorker:
 
         project_dir = self._projects_dir / project_id
         try:
-            result = render_service.render_project(project_id, project_dir, document)
+            result = render_service.render_project(project_id, project_dir, document, job_id=job_id)
         except Exception as exc:  # noqa: BLE001 - report render failures on the job
             logger.error("Render job %s failed: %s", job_id, exc, exc_info=True)
             with self._session_factory() as session:

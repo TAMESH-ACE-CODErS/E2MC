@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -21,7 +22,7 @@ def _wait_for_job(client, job_id, timeout=15.0):
 
 
 def _fake_renderer(monkeypatch, delay=0.0, error=None):
-    def fake(project_id, project_dir, document):
+    def fake(project_id, project_dir, document, job_id=None):
         if delay:
             time.sleep(delay)
         if error:
@@ -48,7 +49,7 @@ def _seed_project_and_job(settings, status="QUEUED"):
 def test_concurrent_claims_render_once(settings, monkeypatch):
     calls = []
 
-    def fake(project_id, project_dir, document):
+    def fake(project_id, project_dir, document, job_id=None):
         calls.append(project_id)
         time.sleep(0.2)
         return RenderResult("a.mp4", "b.mp4")
@@ -238,7 +239,7 @@ def test_list_project_jobs(client, project, monkeypatch):
 
 
 def test_export_retrieval_via_media(client, project, monkeypatch):
-    def fake(project_id, project_dir, document):
+    def fake(project_id, project_dir, document, job_id=None):
         out = project_dir / "exports"
         out.mkdir(parents=True, exist_ok=True)
         (out / "documentary_60s.mp4").write_bytes(b"fake-mp4-bytes")
@@ -257,3 +258,64 @@ def test_export_retrieval_via_media(client, project, monkeypatch):
 
     missing = client.get("/media/" + project["id"] + "/exports/missing.mp4")
     assert missing.status_code == 404
+
+def test_two_renders_produce_distinct_job_directories(client, project, monkeypatch):
+    def fake(project_id, project_dir, document, job_id=None):
+        out = project_dir / "exports" / job_id
+        out.mkdir(parents=True, exist_ok=True)
+        payload = f"render-{job_id}".encode()
+        (out / "documentary_60s.mp4").write_bytes(payload)
+        (out / "short_vertical.mp4").write_bytes(payload)
+        return RenderResult(str(out / "documentary_60s.mp4"), str(out / "short_vertical.mp4"))
+
+    monkeypatch.setattr("api.app.services.render_service.render_project", fake)
+    first_id = client.post(f"/api/projects/{project['id']}/render").json()["id"]
+    first = _wait_for_job(client, first_id)
+    assert first["status"] == "COMPLETED"
+    first_bytes = Path(
+        client.app.state.settings.projects_dir / first["output_documentary"]
+    ).read_bytes()
+
+    second_id = client.post(f"/api/projects/{project['id']}/render").json()["id"]
+    second = _wait_for_job(client, second_id)
+    assert second["status"] == "COMPLETED"
+
+    assert first["output_documentary"] != second["output_documentary"]
+    assert first["output_documentary"].endswith(f"exports/{first_id}/documentary_60s.mp4")
+    assert second["output_documentary"].endswith(f"exports/{second_id}/documentary_60s.mp4")
+    # The earlier render is untouched by the later one.
+    assert Path(
+        client.app.state.settings.projects_dir / first["output_documentary"]
+    ).read_bytes() == first_bytes
+    assert client.get("/media/" + first["output_documentary"]).content == first_bytes
+
+
+def test_render_service_writes_job_scoped_manifest(tmp_path, monkeypatch):
+    import api.app.services.render_service as render_service
+    from api.app.config import BASE_DIR
+
+    document = json.loads((BASE_DIR / "examples" / "sample_doc.json").read_text(encoding="utf-8"))
+    captured = {}
+
+    def fake_render(source_path, doc, work_dir, exports_dir):
+        captured["exports"] = Path(exports_dir)
+        Path(exports_dir).mkdir(parents=True, exist_ok=True)
+        (Path(exports_dir) / "documentary_60s.mp4").write_bytes(b"documentary")
+        (Path(exports_dir) / "short_vertical.mp4").write_bytes(b"short")
+        return {
+            "documentary": str(Path(exports_dir) / "documentary_60s.mp4"),
+            "short": str(Path(exports_dir) / "short_vertical.mp4"),
+        }
+
+    monkeypatch.setattr(render_service, "render_document", fake_render)
+    result = render_service.render_project("proj", tmp_path, document, job_id="jobabc")
+
+    assert captured["exports"] == tmp_path / "exports" / "jobabc"
+    assert result.documentary.endswith("jobabc\\documentary_60s.mp4") or result.documentary.endswith(
+        "jobabc/documentary_60s.mp4"
+    )
+    manifest_path = tmp_path / "exports" / "jobabc" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["job_id"] == "jobabc"
+    assert manifest["documentary"]["sha256"]
+    assert manifest["config"]["scene_count"] == len(document["scenes"])
