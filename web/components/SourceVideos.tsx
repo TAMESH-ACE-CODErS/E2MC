@@ -1,9 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { StatusChip } from "@/components/StatusChip";
-import { API_BASE, api, ApiError } from "@/lib/api";
+import { API_BASE, api, ApiError, isAbortError } from "@/lib/api";
 import { formatBytes, formatDate } from "@/lib/format";
 import type { ClipJob, HighlightDetail, SourceSummary } from "@/lib/types";
 
@@ -58,12 +58,29 @@ function HighlightPanel({ projectId, sourceId }: { projectId: string; sourceId: 
   const [jobsError, setJobsError] = useState<string | null>(null);
   const [busyClip, setBusyClip] = useState(false);
   const [previewId, setPreviewId] = useState<string | null>(null);
+  // In-flight poll requests: starting a new load aborts the previous one,
+  // and unmount aborts whatever is still pending, so navigation never
+  // surfaces a spurious "failed to load" error.
+  const highlightsAbort = useRef<AbortController | null>(null);
+  const jobsAbort = useRef<AbortController | null>(null);
+
+  useEffect(
+    () => () => {
+      highlightsAbort.current?.abort();
+      jobsAbort.current?.abort();
+    },
+    [],
+  );
 
   const load = useCallback(async () => {
+    highlightsAbort.current?.abort();
+    const controller = new AbortController();
+    highlightsAbort.current = controller;
     try {
-      setDetail(await api.getHighlights(projectId, sourceId));
+      setDetail(await api.getHighlights(projectId, sourceId, controller.signal));
       setError(null);
     } catch (err) {
+      if (isAbortError(err)) return;
       setError(err instanceof ApiError ? err.message : "Failed to load highlights.");
     }
   }, [projectId, sourceId]);
@@ -82,11 +99,15 @@ function HighlightPanel({ projectId, sourceId }: { projectId: string; sourceId: 
   }, [active, load]);
 
   const loadJobs = useCallback(async () => {
+    jobsAbort.current?.abort();
+    const controller = new AbortController();
+    jobsAbort.current = controller;
     try {
-      const list = await api.listClips(projectId, sourceId);
+      const list = await api.listClips(projectId, sourceId, controller.signal);
       setJobs(Array.isArray(list) ? list : []);
       setJobsError(null);
     } catch (err) {
+      if (isAbortError(err)) return;
       setJobsError(err instanceof ApiError ? err.message : "Failed to load clips.");
     }
   }, [projectId, sourceId]);
@@ -422,13 +443,20 @@ export function SourceVideos({ projectId }: { projectId: string }) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [aiEnabled, setAiEnabled] = useState<boolean | null>(null);
+  const sourcesAbort = useRef<AbortController | null>(null);
+
+  useEffect(() => () => sourcesAbort.current?.abort(), []);
 
   const load = useCallback(async () => {
+    sourcesAbort.current?.abort();
+    const controller = new AbortController();
+    sourcesAbort.current = controller;
     try {
-      const list = await api.listSources(projectId);
+      const list = await api.listSources(projectId, controller.signal);
       setSources(Array.isArray(list) ? list : []);
       setError(null);
     } catch (err) {
+      if (isAbortError(err)) return;
       setError(err instanceof ApiError ? err.message : "Failed to load source videos.");
     }
   }, [projectId]);
@@ -438,17 +466,17 @@ export function SourceVideos({ projectId }: { projectId: string }) {
   }, [load]);
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     api
-      .getAiStatus()
+      .getAiStatus(controller.signal)
       .then((status) => {
-        if (!cancelled) setAiEnabled(status.enabled);
+        setAiEnabled(status.enabled);
       })
-      .catch(() => {
-        if (!cancelled) setAiEnabled(false);
+      .catch((err) => {
+        if (!isAbortError(err)) setAiEnabled(false);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, []);
 

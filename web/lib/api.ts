@@ -27,11 +27,24 @@ export class ApiError extends Error {
   }
 }
 
+/** True when a fetch was aborted by the caller (e.g. component unmount). */
+export function isAbortError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "name" in err &&
+    (err as { name?: unknown }).name === "AbortError"
+  );
+}
+
 async function send<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
     response = await fetch(`${API_BASE}${path}`, { ...init, cache: "no-store" });
-  } catch {
+  } catch (err) {
+    // Caller-aborted requests (polling cleanup on unmount) are not API
+    // failures; surface them as-is so callers can ignore them silently.
+    if (isAbortError(err)) throw err;
     throw new ApiError(0, "Cannot reach the E2MC API. Is the backend running on " + API_BASE + "?");
   }
   if (!response.ok) {
@@ -90,7 +103,8 @@ export const api = {
   archiveProject: (id: string) => request<Project>(`/api/projects/${id}`, { method: "DELETE" }),
   submitRender: (id: string) => request<Job>(`/api/projects/${id}/render`, { method: "POST" }),
   getJob: (id: string) => request<Job>(`/api/jobs/${id}`),
-  listJobs: (projectId: string) => request<Job[]>(`/api/projects/${projectId}/jobs`),
+  listJobs: (projectId: string, signal?: AbortSignal) =>
+    request<Job[]>(`/api/projects/${projectId}/jobs`, { signal }),
 
   getScript: (projectId: string) => request<Script>(`/api/projects/${projectId}/script`),
   saveScript: (projectId: string, payload: { title: string; content: string; status: string }) =>
@@ -98,7 +112,7 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
-  getAiStatus: () => request<AiStatus>("/api/ai/status"),
+  getAiStatus: (signal?: AbortSignal) => request<AiStatus>("/api/ai/status", { signal }),
   assistScript: (
     projectId: string,
     payload: { mode: "generate" | "rewrite"; brief: string; content?: string },
@@ -182,8 +196,8 @@ export const api = {
       body: form,
     });
   },
-  listSources: (projectId: string) =>
-    request<SourceSummary[]>(`/api/projects/${projectId}/sources`),
+  listSources: (projectId: string, signal?: AbortSignal) =>
+    request<SourceSummary[]>(`/api/projects/${projectId}/sources`, { signal }),
   cancelSource: (projectId: string, sourceId: string) =>
     request<SourceSummary>(`/api/projects/${projectId}/sources/${sourceId}/cancel`, {
       method: "POST",
@@ -192,8 +206,8 @@ export const api = {
     request<SourceSummary>(`/api/projects/${projectId}/sources/${sourceId}/retry`, {
       method: "POST",
     }),
-  getHighlights: (projectId: string, sourceId: string) =>
-    request<HighlightDetail>(`/api/projects/${projectId}/sources/${sourceId}/highlights`),
+  getHighlights: (projectId: string, sourceId: string, signal?: AbortSignal) =>
+    request<HighlightDetail>(`/api/projects/${projectId}/sources/${sourceId}/highlights`, { signal }),
   triggerHighlights: (projectId: string, sourceId: string) =>
     request<HighlightDetail>(`/api/projects/${projectId}/sources/${sourceId}/highlights`, {
       method: "POST",
@@ -213,8 +227,8 @@ export const api = {
       `/api/projects/${projectId}/sources/${sourceId}/highlights/clips`,
       { method: "POST", body: JSON.stringify({ candidate_ids: candidateIds }) },
     ),
-  listClips: (projectId: string, sourceId: string) =>
-    request<ClipJob[]>(`/api/projects/${projectId}/sources/${sourceId}/highlights/clips`),
+  listClips: (projectId: string, sourceId: string, signal?: AbortSignal) =>
+    request<ClipJob[]>(`/api/projects/${projectId}/sources/${sourceId}/highlights/clips`, { signal }),
   getClip: (projectId: string, sourceId: string, clipJobId: string) =>
     request<ClipJob>(
       `/api/projects/${projectId}/sources/${sourceId}/highlights/clips/${clipJobId}`,

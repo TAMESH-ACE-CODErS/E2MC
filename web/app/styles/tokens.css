@@ -1,0 +1,150 @@
+/*
+ * E2MC design tokens.
+ *
+ * Single source of truth for colour, type, spacing, shape, elevation,
+ * motion and layering. Component rules must reference these tokens
+ * instead of hard-coded values, so a future re-theme is one file.
+ *
+ * Legacy aliases (--radius, --space-1…7, --text-*, --surface-*, --muted,
+ * --faint, --ok, --warn, --danger) are intentionally preserved so that
+ * existing screens keep working while they are migrated page by page.
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* ---- surfaces ---------------------------------------------------- */
+  --bg: #0b0c0e;
+  --surface: #111317;
+  --surface-2: #16191d;
+  --surface-3: #1c2025;
+  --surface-inset: #0d0f12;
+  --surface-sunken: #090a0c;
+  --overlay: rgba(6, 7, 8, 0.72);
+
+  /* ---- borders ----------------------------------------------------- */
+  --border: #23272e;
+  --border-strong: #313640;
+  --border-hover: #3d434d;
+  --divider: var(--border);
+
+  /* ---- text -------------------------------------------------------- */
+  --text: #f0f1f3;
+  --muted: #a2a8b3;
+  --faint: #7b828e;
+  --text-inverse: #0b0c0e;
+
+  /* ---- brand ------------------------------------------------------- */
+  /* Restrained brass accent: reads as film/tungsten rather than SaaS blue. */
+  --accent: #d59a5f;
+  --accent-strong: #e8b27c;
+  --accent-press: #c1864c;
+  --accent-dim: rgba(213, 154, 95, 0.12);
+  --accent-soft: rgba(213, 154, 95, 0.06);
+  --accent-line: rgba(213, 154, 95, 0.38);
+  --on-accent: #140d06;
+
+  /* ---- semantic state ---------------------------------------------- */
+  --ok: #6fd3a2;
+  --ok-dim: rgba(111, 211, 162, 0.08);
+  --ok-line: rgba(111, 211, 162, 0.3);
+
+  --warn: #ecc76a;
+  --warn-dim: rgba(236, 199, 106, 0.1);
+  --warn-line: rgba(236, 199, 106, 0.3);
+
+  --danger: #ff8b8b;
+  --danger-dim: rgba(255, 139, 139, 0.08);
+  --danger-line: rgba(255, 139, 139, 0.32);
+
+  --info: #8fb0ff;
+  --info-dim: rgba(143, 176, 255, 0.1);
+  --info-line: rgba(143, 176, 255, 0.32);
+
+  /* ---- typography --------------------------------------------------- */
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, "SF Mono", monospace;
+
+  --text-2xs: 10.5px;
+  --text-xs: 11.5px;
+  --text-sm: 12.5px;
+  --text-base: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 26px;
+  --text-3xl: 34px;
+
+  --leading-tight: 1.15;
+  --leading-snug: 1.35;
+  --leading-normal: 1.55;
+  --leading-relaxed: 1.7;
+
+  --tracking-tight: -0.02em;
+  --tracking-normal: 0;
+  --tracking-wide: 0.08em;
+  --tracking-wider: 0.14em;
+
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --weight-bold: 700;
+
+  /* ---- spacing ------------------------------------------------------ */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
+  --space-8: 64px;
+  --space-9: 80px;
+
+  /* ---- shape -------------------------------------------------------- */
+  --radius-xs: 3px;
+  --radius-sm: 5px;
+  --radius: 7px;
+  --radius-lg: 10px;
+  --radius-xl: 14px;
+  --radius-pill: 999px;
+
+  /* ---- elevation ---------------------------------------------------- */
+  --shadow-xs: 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 8px 24px -12px rgba(0, 0, 0, 0.7);
+  --shadow-lg: 0 24px 64px -24px rgba(0, 0, 0, 0.8);
+  --shadow-focus: 0 0 0 3px var(--accent-dim);
+
+  /* ---- focus -------------------------------------------------------- */
+  --ring-width: 2px;
+  --ring-offset: 2px;
+  --ring-color: var(--accent);
+
+  /* ---- motion ------------------------------------------------------- */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+  --dur-slow: 280ms;
+
+  /* ---- layout ------------------------------------------------------- */
+  --container-max: 1120px;
+  --container-pad: var(--space-5);
+  --measure: 66ch;
+
+  /* ---- layering ----------------------------------------------------- */
+  --z-sticky: 10;
+  --z-overlay: 40;
+  --z-modal: 50;
+  --z-toast: 60;
+
+  /* ---- component aliases -------------------------------------------- */
+  --control-bg: var(--surface-inset);
+  --control-bg-hover: var(--surface-2);
+  --control-border: var(--border-strong);
+  --control-border-hover: var(--border-hover);
+  --card-bg: var(--surface);
+  --card-border: var(--border);
+  --card-border-hover: var(--border-strong);
+}

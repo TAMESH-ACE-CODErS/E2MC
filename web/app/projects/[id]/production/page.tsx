@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { JobHistory } from "@/components/JobHistory";
 import { Notice } from "@/components/Notice";
@@ -11,7 +11,7 @@ import { SourceVideos } from "@/components/SourceVideos";
 import { ProjectNav } from "@/components/ProjectNav";
 import { Shell } from "@/components/Shell";
 import { StatusChip } from "@/components/StatusChip";
-import { api, ApiError } from "@/lib/api";
+import { api, ApiError, isAbortError } from "@/lib/api";
 import { formatDate } from "@/lib/format";
 import type { Job, Preflight, Project, SceneList } from "@/lib/types";
 
@@ -54,10 +54,18 @@ export default function ProductionPage() {
     }
   }, [id]);
 
+  const jobsAbort = useRef<AbortController | null>(null);
+
+  useEffect(() => () => jobsAbort.current?.abort(), []);
+
   const loadJobs = useCallback(async () => {
+    jobsAbort.current?.abort();
+    const controller = new AbortController();
+    jobsAbort.current = controller;
     try {
-      setJobs(await api.listJobs(id));
-    } catch {
+      setJobs(await api.listJobs(id, controller.signal));
+    } catch (err) {
+      if (isAbortError(err)) return;
       /* job history errors are non-fatal; rendering controls stay usable */
     }
   }, [id]);

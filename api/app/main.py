@@ -19,6 +19,7 @@ from .db import (
     ensure_highlight_columns,
     ensure_source_dedup_index,
 )
+from .disconnects import disconnect_log_filter
 from .media import router as media_router
 from .middleware import OriginGuardMiddleware, RequestSizeLimitMiddleware
 from .routers import assets, clips, highlights, jobs, production, projects, scenes, scripts, sources
@@ -55,17 +56,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        worker.start()
-        source_worker.start()
-        highlight_worker.start()
-        clip_worker.start()
-        try:
-            yield
-        finally:
-            worker.stop()
-            source_worker.stop()
-            highlight_worker.stop()
-            clip_worker.stop()
+        # Downgrade only expected Windows transport disconnects (client
+        # seek/navigation/shutdown resets) that reach the event loop after
+        # the ASGI response has ended; see disconnects.py. The previous
+        # handler is restored on shutdown.
+        with disconnect_log_filter():
+            worker.start()
+            source_worker.start()
+            highlight_worker.start()
+            clip_worker.start()
+            try:
+                yield
+            finally:
+                worker.stop()
+                source_worker.stop()
+                highlight_worker.stop()
+                clip_worker.stop()
 
     app = FastAPI(title="E2MC API", version="0.2.0", lifespan=lifespan)
     app.state.settings = settings
