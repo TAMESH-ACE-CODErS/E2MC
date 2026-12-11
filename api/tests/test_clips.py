@@ -259,10 +259,10 @@ def test_verify_failure_fails_and_retry_recovers(client, project, long_video, se
     source, highlights = _completed_highlights(client, project["id"], long_video)
     cand = highlights["candidates"][0]
 
-    def bad_decode(path):
-        raise VerifyError("synthetic decode failure")
+    def bad_decode(path, timeout_seconds):
+        raise clip_service.ClipRenderError("synthetic decode failure")
 
-    monkeypatch.setattr(clip_service, "decode_check", bad_decode)
+    monkeypatch.setattr(clip_service, "_strict_decode_check", bad_decode)
     resp = _trigger(client, project["id"], source["id"], [cand["id"]])
     job_id = resp.json()["jobs"][0]["id"]
     failed = _wait_job(client, project["id"], source["id"], job_id)
@@ -483,7 +483,7 @@ def _mock_verify_env(tmp_path, monkeypatch, *, video_duration=2.0, fmt_duration=
         video["start_time"] = start_time
     info = {"streams": streams, "format": fmt}
     monkeypatch.setattr(clip_service, "ffprobe_probe", lambda p: info)
-    monkeypatch.setattr(clip_service, "decode_check", lambda p: None)
+    monkeypatch.setattr(clip_service, "_strict_decode_check", lambda path, timeout_seconds: None)
     return dummy
 
 
@@ -589,3 +589,105 @@ def test_real_short_clip_verifies(tmp_path, long_video):
         dest, requested_duration=2.0, expected_width=320, expected_height=240, has_audio=True
     )
     assert abs(info["duration_seconds"] - 2.0) <= 0.25
+
+
+# --- Stage 6.3D: strict decode integrity (truncated/corrupt outputs) ------
+
+
+def _rendered_six_second_clip(tmp_path, long_video) -> Path:
+    dest = tmp_path / "good.tmp.mp4"
+    clip_service.render_clip(
+        source_path=long_video, start=2.0, end=8.0, dest_tmp=dest, has_audio=True,
+        should_cancel=lambda: False, timeout_seconds=300,
+    )
+    return dest
+
+
+def _verify6(path):
+    return clip_service.verify_clip(
+        path, requested_duration=6.0, expected_width=320, expected_height=240, has_audio=True
+    )
+
+
+def test_strict_decode_accepts_valid_faststart_clip(tmp_path, long_video):
+    good = _rendered_six_second_clip(tmp_path, long_video)
+    info = _verify6(good)
+    assert abs(info["duration_seconds"] - 6.0) <= 0.25
+
+
+@pytest.mark.parametrize("fraction", [0.5, 0.9, 0.99])
+def test_strict_decode_rejects_truncations(tmp_path, long_video, fraction):
+    """P2 regression: faststart moov survives truncation, so only strict
+    (-xerror) decoding catches missing/corrupt tail data."""
+    good = _rendered_six_second_clip(tmp_path, long_video)
+    data = good.read_bytes()
+    cut = tmp_path / f"trunc_{int(fraction * 100)}.mp4"
+    cut.write_bytes(data[: int(len(data) * fraction)])
+    with pytest.raises(clip_service.ClipRenderError):
+        _verify6(cut)
+
+
+def test_strict_decode_rejects_mid_file_corruption(tmp_path, long_video):
+    good = _rendered_six_second_clip(tmp_path, long_video)
+    blob = bytearray(good.read_bytes())
+    offset = int(len(blob) * 0.55)
+    for k in range(offset, min(len(blob), offset + 4096)):
+        blob[k] ^= 0xFF
+    corrupt = tmp_path / "mid-corrupt.mp4"
+    corrupt.write_bytes(bytes(blob))
+    with pytest.raises(clip_service.ClipRenderError):
+        _verify6(corrupt)
+
+
+def test_strict_decode_rejects_zeroed_tail(tmp_path, long_video):
+    good = _rendered_six_second_clip(tmp_path, long_video)
+    blob = bytearray(good.read_bytes())
+    for k in range(int(len(blob) * 0.9), len(blob)):
+        blob[k] = 0
+    corrupt = tmp_path / "zeroed-tail.mp4"
+    corrupt.write_bytes(bytes(blob))
+    with pytest.raises(clip_service.ClipRenderError):
+        _verify6(corrupt)
+
+
+def test_strict_decode_rejects_header_only_truncation(tmp_path, long_video):
+    good = _rendered_six_second_clip(tmp_path, long_video)
+    data = good.read_bytes()
+    cut = tmp_path / "head-only.mp4"
+    cut.write_bytes(data[: max(1, len(data) // 20)])
+    with pytest.raises(clip_service.ClipRenderError):
+        _verify6(cut)
+
+
+def test_strict_decode_timeout_fails_safely(tmp_path, long_video):
+    good = _rendered_six_second_clip(tmp_path, long_video)
+    # Negative timeout puts the deadline unambiguously in the past on the
+    # first poll (0 races the first tick against process startup).
+    with pytest.raises(clip_service.ClipRenderError, match="timed out"):
+        clip_service._strict_decode_check(good, timeout_seconds=-1)
+
+
+def test_truncated_render_never_publishes_completed_clip(
+    client, project, long_video, settings, monkeypatch
+):
+    """Worker level: a render truncated after encode fails verification,
+    publishes no final file, and cleans temporary output."""
+    source, highlights = _completed_highlights(client, project["id"], long_video)
+    cand = highlights["candidates"][0]
+    original_render = clip_service.render_clip
+
+    def truncating_render(**kwargs):
+        original_render(**kwargs)
+        dest = kwargs["dest_tmp"]
+        data = dest.read_bytes()
+        dest.write_bytes(data[: len(data) // 2])
+
+    monkeypatch.setattr(clip_service, "render_clip", truncating_render)
+    resp = _trigger(client, project["id"], source["id"], [cand["id"]])
+    job_id = resp.json()["jobs"][0]["id"]
+    failed = _wait_job(client, project["id"], source["id"], job_id)
+    assert failed["status"] == "FAILED", failed
+    assert failed["phase"] == "verifying"
+    assert not _clip_file(settings, project["id"], job_id).exists()
+    work_dir = settings.projects_dir / project["id"] / "clips" / job_id / "work"
+    assert not (work_dir / "render.tmp.mp4").exists()

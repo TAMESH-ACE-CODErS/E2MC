@@ -245,6 +245,58 @@ class ClipTriggerOut(BaseModel):
     jobs: list[ClipJobOut]
 
 
+class ClipQcOut(BaseModel):
+    """Persisted advisory QC record. ``state`` is the QC execution
+    lifecycle; ``status`` is the analysis verdict, which stays visible even
+    when the analysis was incomplete."""
+
+    clip_job_id: str
+    project_id: str
+    state: str
+    status: Optional[str] = None
+    qc_version: Optional[str] = None
+    findings: list[Any] = Field(default_factory=list)
+    measured: dict[str, Any] = Field(default_factory=dict)
+    error: Optional[str] = None
+    created_at: datetime
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    updated_at: datetime
+
+    @field_serializer("created_at", "started_at", "finished_at", "updated_at")
+    def _serialize_times(self, value: Optional[datetime]) -> Optional[str]:
+        return _utc_iso(value) if value is not None else None
+
+
+class ClipReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def _clean_reason(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class ClipReviewOut(BaseModel):
+    id: str
+    clip_job_id: str
+    project_id: str
+    decision: str
+    rejection_reason: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+    decided_at: Optional[datetime] = None
+
+    @field_serializer("created_at", "updated_at", "decided_at")
+    def _serialize_times(self, value: Optional[datetime]) -> Optional[str]:
+        return _utc_iso(value) if value is not None else None
+
+
 class SceneAssistRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

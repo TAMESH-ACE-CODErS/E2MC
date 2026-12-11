@@ -245,6 +245,90 @@ class ClipJob(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
+    qc_result = relationship(
+        "ClipQcResult",
+        back_populates="clip_job",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
+
+    review = relationship(
+        "ClipReview",
+        back_populates="clip_job",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
+
+
+class ClipQcResult(Base):
+    """Durable advisory QC result for one completed clip job (Stage 6.4B).
+
+    One row per clip job (unique FK). ``state`` is the QC execution
+    lifecycle (QUEUED/RUNNING/COMPLETED/FAILED) and is deliberately
+    independent of the clip job status: a QC failure never changes the
+    clip lifecycle. ``status``/``findings_json``/``measured_json`` mirror
+    the audited ``qc_service.analyze_clip()`` report verbatim.
+    """
+
+    __tablename__ = "clip_qc_results"
+
+    __table_args__ = (
+        UniqueConstraint("clip_job_id", name="uq_clip_qc_per_job"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    clip_job_id: Mapped[str] = mapped_column(
+        ForeignKey("clip_jobs.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    state: Mapped[str] = mapped_column(String(20), default="QUEUED", nullable=False, index=True)
+    status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    qc_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    findings_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    measured_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+    clip_job = relationship("ClipJob", back_populates="qc_result")
+
+
+class ClipReview(Base):
+    """One durable editorial decision per clip job (Stage 6.4C).
+
+    Deliberately separate from ``ClipQcResult``: a review never rewrites
+    QC findings, execution state, or analysis status, and a rejection is an
+    editorial outcome rather than a render failure. ``PENDING`` is the
+    schema default; a clip with no row has not been reviewed yet.
+    """
+
+    __tablename__ = "clip_reviews"
+
+    __table_args__ = (
+        UniqueConstraint("clip_job_id", name="uq_clip_review_per_job"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    clip_job_id: Mapped[str] = mapped_column(
+        ForeignKey("clip_jobs.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    decision: Mapped[str] = mapped_column(
+        String(20), default="PENDING", nullable=False, index=True
+    )
+    rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    clip_job = relationship("ClipJob", back_populates="review")
+
 
 class Job(Base):
     __tablename__ = "jobs"

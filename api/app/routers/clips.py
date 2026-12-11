@@ -5,6 +5,7 @@ the same candidate+profile is returned, never duplicated); retry/cancel
 use conditional transitions consistent with the highlight lifecycle.
 """
 
+import json
 import math
 from datetime import datetime, timezone
 
@@ -14,9 +15,23 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..deps import get_session
-from ..models import ClipJob, HighlightAnalysis, HighlightCandidate, SourceAnalysis
-from ..schemas import ClipJobOut, ClipTriggerOut, ClipTriggerRequest
-from .sources import _get_source
+from ..models import (
+    ClipJob,
+    ClipQcResult,
+    ClipReview,
+    HighlightAnalysis,
+    HighlightCandidate,
+    SourceAnalysis,
+)
+from ..schemas import (
+    ClipJobOut,
+    ClipQcOut,
+    ClipReviewOut,
+    ClipReviewRequest,
+    ClipTriggerOut,
+    ClipTriggerRequest,
+)
+from .sources import _get_project, _get_source
 
 router = APIRouter(prefix="/api", tags=["clips"])
 
@@ -304,3 +319,272 @@ def cancel_clip(
     session.commit()
     session.refresh(row)
     return _job_out(row)
+
+
+# -- persisted QC results (Stage 6.4C, read-only) -------------------------
+
+
+def _load_findings(text: str | None) -> list:
+    """Parse persisted findings defensively; never recompute or mutate."""
+    try:
+        value = json.loads(text or "[]")
+    except ValueError:
+        return []
+    return value if isinstance(value, list) else []
+
+
+def _load_measured(text: str | None) -> dict:
+    try:
+        value = json.loads(text or "{}")
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _qc_out(row: ClipQcResult) -> ClipQcOut:
+    return ClipQcOut(
+        clip_job_id=row.clip_job_id,
+        project_id=row.project_id,
+        state=row.state,
+        status=row.status,
+        qc_version=row.qc_version,
+        findings=_load_findings(row.findings_json),
+        measured=_load_measured(row.measured_json),
+        error=row.error,
+        created_at=row.created_at,
+        started_at=row.started_at,
+        finished_at=row.finished_at,
+        updated_at=row.updated_at,
+    )
+
+
+def _get_qc(session: Session, clip_job_id: str) -> ClipQcResult:
+    row = (
+        session.query(ClipQcResult)
+        .filter(ClipQcResult.clip_job_id == clip_job_id)
+        .first()
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="QC result not found for this clip.")
+    return row
+
+
+@router.get(
+    "/projects/{project_id}/sources/{source_id}/highlights/clips/{clip_job_id}/qc",
+    response_model=ClipQcOut,
+)
+def get_clip_qc(
+    project_id: str,
+    source_id: str,
+    clip_job_id: str,
+    session: Session = Depends(get_session),
+):
+    source = _get_source(session, project_id, source_id)
+    job = _get_job(session, source.id, clip_job_id)
+    return _qc_out(_get_qc(session, job.id))
+
+
+@router.get("/projects/{project_id}/qc-results", response_model=list[ClipQcOut])
+def list_project_qc(project_id: str, session: Session = Depends(get_session)):
+    _get_project(session, project_id)
+    rows = (
+        session.query(ClipQcResult)
+        .filter(ClipQcResult.project_id == project_id)
+        .order_by(ClipQcResult.created_at.desc())
+        .all()
+    )
+    return [_qc_out(row) for row in rows]
+
+
+# -- editorial review (Stage 6.4C) ---------------------------------------
+
+
+def _review_out(row: ClipReview) -> ClipReviewOut:
+    return ClipReviewOut(
+        id=row.id,
+        clip_job_id=row.clip_job_id,
+        project_id=row.project_id,
+        decision=row.decision,
+        rejection_reason=row.rejection_reason,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+        decided_at=row.decided_at,
+    )
+
+
+def _get_review(session: Session, clip_job_id: str) -> ClipReview:
+    row = (
+        session.query(ClipReview)
+        .filter(ClipReview.clip_job_id == clip_job_id)
+        .first()
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Review not found for this clip.")
+    return row
+
+
+def _require_completed_qc(session: Session, clip_job_id: str) -> None:
+    """A clip is reviewable only after a successful QC execution.
+
+    An ``incomplete`` analysis still counts (the execution completed and
+    its verdict stays visible); a FAILED execution never does.
+    """
+    qc = (
+        session.query(ClipQcResult)
+        .filter(ClipQcResult.clip_job_id == clip_job_id)
+        .first()
+    )
+    if qc is None:
+        raise HTTPException(
+            status_code=409, detail="QC has not been completed for this clip yet."
+        )
+    if qc.state != "COMPLETED":
+        raise HTTPException(
+            status_code=409,
+            detail="QC analysis did not complete; the clip cannot be reviewed yet.",
+        )
+
+
+def _decide(
+    session: Session, job: ClipJob, decision: str, reason: str | None
+) -> tuple[ClipReview, bool]:
+    """Apply one editorial decision with create/compare-and-set semantics.
+
+    Returns ``(row, created)`` where ``created`` is True only when the
+    decision changed. Repeating the current decision is a no-op. A
+    conflicting decision only applies if it wins the CAS against the
+    decision that was read; losing the race surfaces as HTTP 409 instead of
+    silently overwriting the other reviewer's choice.
+    """
+    now = datetime.now(timezone.utc)
+    if decision == "PENDING":  # never accepted from a request
+        raise HTTPException(status_code=422, detail="Invalid review decision.")
+    for _attempt in range(2):
+        row = (
+            session.query(ClipReview)
+            .filter(ClipReview.clip_job_id == job.id)
+            .first()
+        )
+        if row is None:
+            row = ClipReview(
+                clip_job_id=job.id,
+                project_id=job.project_id,
+                decision=decision,
+                rejection_reason=reason,
+                decided_at=now,
+            )
+            session.add(row)
+            try:
+                session.commit()
+                return row, True
+            except IntegrityError:
+                # Lost the create race: re-read and CAS on the winner's row.
+                session.rollback()
+                continue
+        if row.decision == decision:
+            return row, False
+        changed = session.execute(
+            update(ClipReview)
+            .where(
+                ClipReview.id == row.id,
+                ClipReview.decision == row.decision,
+            )
+            .values(
+                decision=decision,
+                rejection_reason=reason,
+                decided_at=now,
+                updated_at=now,
+            )
+        )
+        if changed.rowcount == 1:
+            session.commit()
+            session.refresh(row)
+            return row, True
+        session.rollback()
+        latest = (
+            session.query(ClipReview)
+            .filter(ClipReview.clip_job_id == job.id)
+            .first()
+        )
+        if latest is not None and latest.decision == decision:
+            return latest, False
+        raise HTTPException(
+            status_code=409,
+            detail="Review decision changed concurrently; reload and retry.",
+        )
+    raise HTTPException(
+        status_code=409,
+        detail="Review decision changed concurrently; reload and retry.",
+    )
+
+
+@router.get(
+    "/projects/{project_id}/sources/{source_id}/highlights/clips/{clip_job_id}/review",
+    response_model=ClipReviewOut,
+)
+def get_clip_review(
+    project_id: str,
+    source_id: str,
+    clip_job_id: str,
+    session: Session = Depends(get_session),
+):
+    source = _get_source(session, project_id, source_id)
+    job = _get_job(session, source.id, clip_job_id)
+    return _review_out(_get_review(session, job.id))
+
+
+@router.post(
+    "/projects/{project_id}/sources/{source_id}/highlights/clips/{clip_job_id}/review/approve",
+    response_model=ClipReviewOut,
+    status_code=201,
+)
+def approve_clip(
+    project_id: str,
+    source_id: str,
+    clip_job_id: str,
+    response: Response,
+    session: Session = Depends(get_session),
+):
+    source = _get_source(session, project_id, source_id)
+    job = _get_job(session, source.id, clip_job_id)
+    _require_completed_qc(session, job.id)
+    row, created = _decide(session, job, "APPROVED", None)
+    if not created:
+        response.status_code = 200
+    return _review_out(row)
+
+
+@router.post(
+    "/projects/{project_id}/sources/{source_id}/highlights/clips/{clip_job_id}/review/reject",
+    response_model=ClipReviewOut,
+    status_code=201,
+)
+def reject_clip(
+    project_id: str,
+    source_id: str,
+    clip_job_id: str,
+    response: Response,
+    payload: ClipReviewRequest | None = None,
+    session: Session = Depends(get_session),
+):
+    source = _get_source(session, project_id, source_id)
+    job = _get_job(session, source.id, clip_job_id)
+    _require_completed_qc(session, job.id)
+    row, created = _decide(
+        session, job, "REJECTED", payload.reason if payload is not None else None
+    )
+    if not created:
+        response.status_code = 200
+    return _review_out(row)
+
+
+@router.get("/projects/{project_id}/clip-reviews", response_model=list[ClipReviewOut])
+def list_project_reviews(project_id: str, session: Session = Depends(get_session)):
+    _get_project(session, project_id)
+    rows = (
+        session.query(ClipReview)
+        .filter(ClipReview.project_id == project_id)
+        .order_by(ClipReview.updated_at.desc())
+        .all()
+    )
+    return [_review_out(row) for row in rows]

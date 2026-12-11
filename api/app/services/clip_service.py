@@ -17,7 +17,7 @@ from typing import Callable, Optional
 
 from e2mc.errors import VerifyError
 from e2mc.render import ffmpeg as ffmpeg_module
-from e2mc.verify.ffprobe import decode_check, probe as ffprobe_probe
+from e2mc.verify.ffprobe import probe as ffprobe_probe
 
 logger = logging.getLogger("e2mc.clips")
 
@@ -191,6 +191,61 @@ def _duration_tolerance(requested_duration: float, fps: Optional[float]) -> floa
     return tolerance
 
 
+def _strict_decode_check(path: Path, timeout_seconds: int) -> None:
+    """Full-decode integrity pass with strict error handling.
+
+    The Stage 0 ``decode_check`` only inspects the ffmpeg exit code, but a
+    plain decode can log corruption errors (truncated/corrupt packets in a
+    faststart file whose moov metadata still probes correctly) and still
+    exit 0. ``-xerror`` makes ffmpeg exit non-zero on the first decode
+    error, which closes that gap. Output is drained into a bounded tail
+    buffer so a pathological stderr stream cannot accumulate in memory.
+    """
+    ffmpeg = ffmpeg_module.get_ffmpeg()
+    if not ffmpeg:
+        raise ClipRenderError("Output verification failed: decode check failed.")
+    cmd = [ffmpeg, "-xerror", "-v", "error", "-i", str(path), "-f", "null", "-"]
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+        )
+    except OSError as exc:
+        raise ClipRenderError("Output verification failed: decode check failed.") from exc
+
+    tail: deque[str] = deque(maxlen=50)
+
+    def drain() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            tail.append(line.rstrip())
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    deadline = time.monotonic() + timeout_seconds
+    timed_out = False
+    while proc.poll() is None:
+        if time.monotonic() > deadline:
+            timed_out = True
+            _terminate(proc)
+            break
+        time.sleep(0.1)
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
+    reader.join(timeout=5)
+    if timed_out:
+        raise ClipRenderError("Output verification failed: decode timed out.")
+    if proc.returncode != 0:
+        logger.warning("strict decode failed rc=%s tail=%s", proc.returncode, list(tail)[-5:])
+        raise ClipRenderError("Output verification failed: decode check failed.")
+
+
+def _decode_timeout_seconds(requested_duration: float) -> int:
+    return int(min(600, max(120, requested_duration * 4)))
+
+
 def verify_clip(
     path: Path,
     *,
@@ -247,10 +302,7 @@ def verify_clip(
     elif audio is not None:
         raise ClipRenderError("Output verification failed: unexpected audio stream.")
 
-    try:
-        decode_check(path)
-    except VerifyError as exc:
-        raise ClipRenderError("Output verification failed: decode check failed.") from exc
+    _strict_decode_check(path, _decode_timeout_seconds(float(requested_duration)))
 
     return {
         "duration_seconds": round(duration, 3),
