@@ -59,13 +59,14 @@ __all__ = [
     "connect_pinned",
     "default_resolver",
     "normalize_url",
+    "RedirectChain",
+    "begin_redirect_chain",
     "open_validated",
     "redact_mapping",
     "redact_text",
     "redact_url",
     "resolve_and_validate_addresses",
     "safe_error_summary",
-    "validate_redirect_target",
     "validate_url",
 ]
 
@@ -75,6 +76,11 @@ Resolver = Callable[[str, int], Iterable[str]]
 # Proposed T4-B defaults (documented here; intentionally NOT wired into
 # Settings in T4-A — the ingestion stage owns download configuration).
 DEFAULT_MAX_REDIRECTS = 5
+# Absolute ceiling for the redirect policy (T4-A.2/R-06): ordinary media
+# flows follow at most a handful of redirects; 10 leaves generous
+# headroom while making it impossible to configure the limit away.
+ABSOLUTE_MAX_REDIRECTS = 10
+MAX_REDACTED_URL_LENGTH = 500
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 10.0
 DEFAULT_READ_TIMEOUT_SECONDS = 30.0
 DEFAULT_TOTAL_DOWNLOAD_DEADLINE_SECONDS = 1800
@@ -135,10 +141,6 @@ class NormalizedUrl:
 class ValidatedUrl:
     normalized: NormalizedUrl
     addresses: tuple[Address, ...]  # validated public IPs (may be v4-mapped-normalized)
-    # Redirects already followed to reach this URL. Carried immutably on
-    # the value itself (F-04) so no caller-held counter can be reset to
-    # defeat the redirect limit mid-chain.
-    redirects_followed: int = 0
 
     @property
     def host(self) -> str:
@@ -350,45 +352,130 @@ def validate_url(raw: str, resolver: Optional[Resolver] = None) -> ValidatedUrl:
 # ---------------------------------------------------------------------------
 
 
-def validate_redirect_target(
-    current: ValidatedUrl,
-    location: str,
-    *,
-    resolver: Optional[Resolver] = None,
-    max_redirects: int = DEFAULT_MAX_REDIRECTS,
-) -> ValidatedUrl:
-    """Validate one redirect hop from ``current`` to ``location``.
+def _validate_redirect_policy(max_redirects) -> int:
+    """Validate a redirect-limit policy value (R-06).
 
-    The hop count lives on ``current`` itself (``redirects_followed``),
-    incremented immutably into each returned target — a caller cannot
-    reset the limit mid-chain without going back to a pre-redirect URL,
-    which starts a new chain by definition. The target — relative
-    references resolved against the current URL — must pass the complete
-    normalization + DNS validation again, including HTTPS-only (so
-    downgrade is impossible) and the signed-query rule.
+    Must be a real integer (booleans and floats rejected) between 0 and
+    ``ABSOLUTE_MAX_REDIRECTS`` inclusive. 0 is meaningful: no redirects
+    permitted. The policy is resolved once per ingestion operation by
+    the caller (future T4-B settings) and then carried immutably by
+    ``RedirectChain`` for the whole chain.
     """
-    if not isinstance(current, ValidatedUrl):
+    if (
+        isinstance(max_redirects, bool)
+        or not isinstance(max_redirects, int)
+        or max_redirects < 0
+        or max_redirects > ABSOLUTE_MAX_REDIRECTS
+    ):
         raise UrlSecurityError(
-            "invalid_validated_url", "Redirect source is not a validated URL."
+            "invalid_redirect_policy",
+            f"Redirect limit must be an integer between 0 and {ABSOLUTE_MAX_REDIRECTS}.",
         )
-    followed = current.redirects_followed
-    if isinstance(followed, bool) or not isinstance(followed, int) or followed < 0:
+    return max_redirects
+
+
+_CHAIN_TOKEN = object()
+
+
+class RedirectChain:
+    """Immutable redirect progression state (R-02).
+
+    Instances can only be created by ``begin_redirect_chain()`` or by
+    ``next()`` on an existing chain — direct construction and
+    ``dataclasses.replace()``-style rebuilding fail because the private
+    token is required. The hop count and the redirect policy are
+    captured at chain start and cannot be reset or raised mid-chain
+    through the public contract. (Deliberate in-process tampering via
+    ``object.__setattr__`` remains possible against any Python object;
+    the guarantee covers accidental misuse and ordinary control flow,
+    which is the threat model for application code.)
+
+    T4-B consumption: keep the chain object in memory for the duration
+    of one download; never reconstruct hop state from storage.
+    """
+
+    __slots__ = ("_current", "_hops", "_max_redirects")
+
+    def __init__(self, current, hops, max_redirects, *, _token=None):
+        if _token is not _CHAIN_TOKEN:
+            raise UrlSecurityError(
+                "invalid_redirect_chain",
+                "RedirectChain must be created via begin_redirect_chain() or next().",
+            )
+        object.__setattr__(self, "_current", current)
+        object.__setattr__(self, "_hops", hops)
+        object.__setattr__(self, "_max_redirects", max_redirects)
+
+    @property
+    def current(self) -> ValidatedUrl:
+        """The most recently validated URL in the chain."""
+        return self._current
+
+    @property
+    def hops(self) -> int:
+        """Redirects followed so far in this chain."""
+        return self._hops
+
+    @property
+    def max_redirects(self) -> int:
+        """The immutable redirect policy captured at chain start."""
+        return self._max_redirects
+
+    def next(
+        self, location: str, *, resolver: Optional[Resolver] = None
+    ) -> "RedirectChain":
+        """Validate the next redirect target and return the extended chain.
+
+        The target — relative references resolved against the current
+        URL — must pass complete normalization + DNS validation again,
+        including HTTPS-only (downgrade impossible) and the signed-query
+        rule. Raises ``redirect_limit_exceeded`` once the chain's policy
+        budget is spent.
+        """
+        if (
+            isinstance(self._hops, bool)
+            or not isinstance(self._hops, int)
+            or self._hops < 0
+            or isinstance(self._max_redirects, bool)
+            or not isinstance(self._max_redirects, int)
+            or self._max_redirects < 0
+        ):
+            raise UrlSecurityError(
+                "invalid_redirect_chain", "Redirect chain state is malformed."
+            )
+        if self._hops >= self._max_redirects:
+            raise UrlSecurityError(
+                "redirect_limit_exceeded", "Too many redirects; the download was stopped."
+            )
+        if not isinstance(location, str) or not location:
+            raise UrlSecurityError("invalid_url", "Redirect target is empty.")
+        joined = urljoin(self._current.normalized.url, location)
+        target = validate_url(joined, resolver)
+        return RedirectChain(
+            target, self._hops + 1, self._max_redirects, _token=_CHAIN_TOKEN
+        )
+
+
+def begin_redirect_chain(
+    validated: ValidatedUrl,
+    *,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+) -> RedirectChain:
+    """Start a redirect chain from a validated URL under a fixed policy.
+
+    The initial URL is re-validated at this boundary (same checks the
+    connector applies), so a manually assembled ``ValidatedUrl`` cannot
+    smuggle unsafe state into a chain.
+    """
+    if not isinstance(validated, ValidatedUrl):
         raise UrlSecurityError(
-            "invalid_validated_url", "Redirect source carries an invalid hop count."
+            "invalid_validated_url", "Redirect chain must start from a validated URL."
         )
-    if followed >= max_redirects:
-        raise UrlSecurityError(
-            "redirect_limit_exceeded", "Too many redirects; the download was stopped."
-        )
-    if not isinstance(location, str) or not location:
-        raise UrlSecurityError("invalid_url", "Redirect target is empty.")
-    joined = urljoin(current.normalized.url, location)
-    target = validate_url(joined, resolver)
-    return ValidatedUrl(
-        normalized=target.normalized,
-        addresses=target.addresses,
-        redirects_followed=followed + 1,
-    )
+    policy = _validate_redirect_policy(max_redirects)
+    normalized = _revalidate_normalized(validated.normalized)
+    addresses = _revalidate_addresses(validated.addresses)
+    fresh = ValidatedUrl(normalized=normalized, addresses=addresses)
+    return RedirectChain(fresh, 0, policy, _token=_CHAIN_TOKEN)
 
 
 # ---------------------------------------------------------------------------
@@ -485,21 +572,48 @@ def _revalidate_addresses(addresses) -> tuple[Address, ...]:
     return tuple(validated)
 
 
+_CONNECTION_GUARDED_ATTRS = frozenset(
+    {"sock", "host", "port", "_pinned_used", "_in_request", "_sealed"}
+)
+
+
 class _SingleUsePinnedConnection(http.client.HTTPConnection):
     """HTTPConnection that permits exactly one request attempt, ever.
 
     The first request/send/putrequest consumes the connection *before*
     delegating (so a failed attempt locks it too); close() is terminal.
     connect() — http.client's auto-open/reconnect path, which would
-    re-resolve the hostname — is overridden to always raise. This makes
-    the pinned-resolution guarantee a property of the returned object,
-    not a caller convention (F-01).
+    re-resolve the hostname — is overridden to always raise. After
+    construction the connector seals the object: ordinary assignment to
+    ``sock`` or the guard state raises ``connection_tampered``, and
+    deletion of guarded attributes is likewise rejected (R-01). This
+    protects against accidental or ordinary external mutation; code
+    executing in-process with deliberate ``object.__setattr__`` /
+    ``__dict__`` manipulation remains outside the trust boundary any
+    Python object can enforce.
     """
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._pinned_used = False
-        self._in_request = False
+        object.__setattr__(self, "_pinned_used", False)
+        object.__setattr__(self, "_in_request", False)
+        object.__setattr__(self, "_sealed", False)
+
+    def __setattr__(self, name, value):
+        if name in _CONNECTION_GUARDED_ATTRS and self.__dict__.get("_sealed", False):
+            raise UrlConnectionError(
+                "connection_tampered",
+                "Pinned connection state cannot be modified after establishment.",
+            )
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name):
+        if name in _CONNECTION_GUARDED_ATTRS and self.__dict__.get("_sealed", False):
+            raise UrlConnectionError(
+                "connection_tampered",
+                "Pinned connection state cannot be modified after establishment.",
+            )
+        super().__delattr__(name)
 
     def _consume(self) -> None:
         if self._pinned_used:
@@ -507,7 +621,7 @@ class _SingleUsePinnedConnection(http.client.HTTPConnection):
                 "connection_reused",
                 "Pinned connections are single-use and cannot be reused or reconnected.",
             )
-        self._pinned_used = True
+        object.__setattr__(self, "_pinned_used", True)
 
     def connect(self):  # noqa: D102 - guarded below
         raise UrlConnectionError(
@@ -517,13 +631,13 @@ class _SingleUsePinnedConnection(http.client.HTTPConnection):
 
     def request(self, method, url, body=None, headers={}, *, encode_chunked=False):
         self._consume()
-        self._in_request = True
+        object.__setattr__(self, "_in_request", True)
         try:
             return super().request(
                 method, url, body=body, headers=headers, encode_chunked=encode_chunked
             )
         finally:
-            self._in_request = False
+            object.__setattr__(self, "_in_request", False)
 
     def send(self, data):
         # http.client's own request() flow calls send() internally while
@@ -533,7 +647,7 @@ class _SingleUsePinnedConnection(http.client.HTTPConnection):
                 "connection_reused",
                 "Pinned connections are single-use and cannot be reused or reconnected.",
             )
-        self._pinned_used = True
+        object.__setattr__(self, "_pinned_used", True)
         return super().send(data)
 
     def putrequest(self, method, url, **kwargs):
@@ -542,8 +656,26 @@ class _SingleUsePinnedConnection(http.client.HTTPConnection):
         return super().putrequest(method, url, **kwargs)
 
     def close(self):
-        self._pinned_used = True
-        return super().close()
+        # No unsealing window (N-01): the object stays sealed for the
+        # entire close sequence. The socket is detached via
+        # object.__setattr__ (the same mechanism stdlib close() uses
+        # internally: capture sock, set self.sock = None, close it, then
+        # close any response) so a socket close() callback that tries to
+        # mutate this connection hits the seal instead of succeeding.
+        object.__setattr__(self, "_pinned_used", True)
+        object.__setattr__(
+            self, "_HTTPConnection__state", getattr(http.client, "_CS_IDLE", "Idle")
+        )
+        sock = object.__getattribute__(self, "sock")
+        object.__setattr__(self, "sock", None)
+        try:
+            if sock is not None:
+                _close_quietly(sock)
+        finally:
+            response = self.__dict__.get("_HTTPConnection__response")
+            object.__setattr__(self, "_HTTPConnection__response", None)
+            if response is not None:
+                _close_quietly(response)
 
 
 def _close_quietly(sock) -> None:
@@ -553,8 +685,34 @@ def _close_quietly(sock) -> None:
         pass
 
 
+def _validate_wrapped_socket(wrapped) -> None:
+    """Prove a wrapped socket satisfies http.client's lifecycle (R-04).
+
+    http.client needs ``sendall`` to transmit, ``makefile`` to read the
+    response, and ``close`` for cleanup. Anything else is rejected now —
+    with the raw socket closed by the caller — instead of failing later
+    as a raw AttributeError mid-request.
+    """
+    for attr in ("sendall", "makefile", "close"):
+        try:
+            member = getattr(wrapped, attr, None)
+        except Exception:
+            member = None
+        if not callable(member):
+            raise UrlConnectionError(
+                "invalid_wrapped_socket",
+                "Secure connection returned an unusable socket.",
+            )
+
+
 def _make_verified_context(ssl_context_factory):
-    """Build an SSL context and prove it actually verifies (F-03)."""
+    """Build an SSL context and prove it actually verifies (F-03/R-03).
+
+    Every attribute read is guarded: a context whose properties raise
+    (or raise anything but AttributeError) fails closed as
+    ``tls_context_invalid`` rather than escaping raw. BaseExceptions
+    (KeyboardInterrupt/SystemExit) are deliberately not caught.
+    """
     factory = ssl_context_factory or ssl.create_default_context
     try:
         context = factory()
@@ -562,11 +720,16 @@ def _make_verified_context(ssl_context_factory):
         raise UrlConnectionError(
             "tls_context_invalid", "Secure connection context could not be created."
         ) from exc
-    if (
-        getattr(context, "check_hostname", None) is not True
-        or getattr(context, "verify_mode", None) != ssl.CERT_REQUIRED
-        or not callable(getattr(context, "wrap_socket", None))
-    ):
+    try:
+        check_hostname = context.check_hostname
+        verify_mode = context.verify_mode
+        wrap_socket = context.wrap_socket
+    except Exception as exc:
+        raise UrlConnectionError(
+            "tls_context_invalid",
+            "Secure connection context does not enforce certificate verification.",
+        ) from exc
+    if check_hostname is not True or verify_mode != ssl.CERT_REQUIRED or not callable(wrap_socket):
         raise UrlConnectionError(
             "tls_context_invalid",
             "Secure connection context does not enforce certificate verification.",
@@ -601,8 +764,15 @@ def _connect_to_ip(
         raise UrlConnectionError(
             "connect_failed", "Could not connect to the URL host."
         ) from exc
+    secure_socket = None
     try:
         secure_socket = context.wrap_socket(raw_socket, server_hostname=host)
+        _validate_wrapped_socket(secure_socket)
+    except UrlSecurityError:
+        _close_quietly(secure_socket)
+        if secure_socket is not raw_socket:
+            _close_quietly(raw_socket)
+        raise
     except Exception as exc:
         _close_quietly(raw_socket)
         raise UrlConnectionError(
@@ -611,6 +781,7 @@ def _connect_to_ip(
     try:
         connection = _SingleUsePinnedConnection(host, port=port, timeout=timeout)
         connection.sock = secure_socket
+        object.__setattr__(connection, "_sealed", True)
     except Exception as exc:
         _close_quietly(secure_socket)
         raise UrlConnectionError(
@@ -769,7 +940,12 @@ def redact_url(url) -> str:
             for key, value in pairs
         ]
         query = f"?{urlencode(redacted_pairs)}" if redacted_pairs else ""
-        return f"{parsed.scheme}://{userinfo}{host}{port}{parsed.path}{query}"
+        rendered = f"{parsed.scheme}://{userinfo}{host}{port}{parsed.path}{query}"
+        # Bounded output (R-05): redaction happens first, truncation last,
+        # so a secret can never survive past the cut.
+        if len(rendered) > MAX_REDACTED_URL_LENGTH:
+            rendered = rendered[: MAX_REDACTED_URL_LENGTH - 1] + "…"
+        return rendered
     except Exception:
         return "[invalid-url-redacted]"
 

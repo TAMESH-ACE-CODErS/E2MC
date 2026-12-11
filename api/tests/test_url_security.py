@@ -21,10 +21,15 @@ import pytest
 
 from api.app import url_security
 from api.app.url_security import (
+    ABSOLUTE_MAX_REDIRECTS,
+    DEFAULT_MAX_REDIRECTS,
+    MAX_REDACTED_URL_LENGTH,
     NormalizedUrl,
+    RedirectChain,
     UrlConnectionError,
     UrlSecurityError,
     ValidatedUrl,
+    begin_redirect_chain,
     classify_url,
     connect_pinned,
     normalize_url,
@@ -34,7 +39,6 @@ from api.app.url_security import (
     redact_url,
     resolve_and_validate_addresses,
     safe_error_summary,
-    validate_redirect_target,
     validate_url,
 )
 
@@ -445,21 +449,21 @@ def _redirect_resolver():
 def test_relative_redirect_same_host():
     resolver = _redirect_resolver()
     current = validate_url("https://a.example/start.mp4", resolver)
-    target = validate_redirect_target(current, "/next.mp4", resolver=resolver)
-    assert target.host == "a.example"
-    assert target.normalized.path_and_query == "/next.mp4"
-    assert target.redirects_followed == 1
+    chain = begin_redirect_chain(current).next("/next.mp4", resolver=resolver)
+    assert chain.current.host == "a.example"
+    assert chain.current.normalized.path_and_query == "/next.mp4"
+    assert chain.hops == 1
 
 
 def test_absolute_and_protocol_relative_redirects():
     resolver = _redirect_resolver()
     current = validate_url("https://a.example/start.mp4", resolver)
-    assert validate_redirect_target(
-        current, "https://b.example/v.mp4", resolver=resolver
-    ).host == "b.example"
-    assert validate_redirect_target(
-        current, "//b.example/v.mp4", resolver=resolver
-    ).host == "b.example"
+    assert begin_redirect_chain(current).next(
+        "https://b.example/v.mp4", resolver=resolver
+    ).current.host == "b.example"
+    assert begin_redirect_chain(current).next(
+        "//b.example/v.mp4", resolver=resolver
+    ).current.host == "b.example"
 
 
 @pytest.mark.parametrize(
@@ -478,30 +482,32 @@ def test_absolute_and_protocol_relative_redirects():
 def test_unsafe_redirects_rejected(location, code):
     resolver = _redirect_resolver()
     current = validate_url("https://a.example/start.mp4", resolver)
-    assert _code(validate_redirect_target, current, location, resolver=resolver) == code
+    chain = begin_redirect_chain(current)
+    assert _code(chain.next, location, resolver=resolver) == code
 
 
 def test_redirect_limit_contract():
     resolver = _redirect_resolver()
     current = validate_url("https://a.example/start.mp4", resolver)
-    # Five redirects may be followed (counts 1..5); the sixth is refused.
+    chain = begin_redirect_chain(current)
+    # Five redirects may be followed (hops 1..5); the sixth is refused.
     for expected in range(1, 6):
-        current = validate_redirect_target(current, "/x.mp4", resolver=resolver)
-        assert current.redirects_followed == expected
-    assert _code(validate_redirect_target, current, "/x.mp4", resolver=resolver) == (
-        "redirect_limit_exceeded"
-    )
+        chain = chain.next("/x.mp4", resolver=resolver)
+        assert chain.hops == expected
+    assert _code(chain.next, "/x.mp4", resolver=resolver) == "redirect_limit_exceeded"
 
 
 def test_redirect_chain_cannot_be_reset_by_reusing_earlier_result():
     resolver = _redirect_resolver()
     start = validate_url("https://a.example/start.mp4", resolver)
-    hop1 = validate_redirect_target(start, "/one.mp4", resolver=resolver)
-    hop2 = validate_redirect_target(hop1, "/two.mp4", resolver=resolver)
-    assert hop2.redirects_followed == 2
-    # Re-deriving from the start only ever yields count 1 — never a
-    # continuation beyond the parent's own count, and never negative.
-    assert validate_redirect_target(start, "/alt.mp4", resolver=resolver).redirects_followed == 1
+    hop1 = begin_redirect_chain(start).next("/one.mp4", resolver=resolver)
+    hop2 = hop1.next("/two.mp4", resolver=resolver)
+    assert hop2.hops == 2
+    # Re-deriving from an earlier chain object forks from that object's
+    # own count (parent+1) — progression is monotonic along any lineage
+    # and can never drop below the parent chain's count.
+    fork_start = begin_redirect_chain(start)
+    assert fork_start.next("/alt.mp4", resolver=resolver).hops == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1021,14 +1027,447 @@ def test_f06_redact_url_audit_reproduction_exact():
 def test_f04_redirect_loop_eventually_hits_limit():
     resolver = _redirect_resolver()
     current = validate_url("https://a.example/start.mp4", resolver)
+    chain = begin_redirect_chain(current)
     for _ in range(5):
-        current = validate_redirect_target(current, "/loop.mp4", resolver=resolver)
+        chain = chain.next("/loop.mp4", resolver=resolver)
     with pytest.raises(UrlSecurityError) as excinfo:
-        validate_redirect_target(current, "/loop.mp4", resolver=resolver)
+        chain.next("/loop.mp4", resolver=resolver)
     assert excinfo.value.code == "redirect_limit_exceeded"
 
 
 def test_f04_empty_location_rejected():
     resolver = _redirect_resolver()
     current = validate_url("https://a.example/start.mp4", resolver)
-    assert _code(validate_redirect_target, current, "", resolver=resolver) == "invalid_url"
+    chain = begin_redirect_chain(current)
+    assert _code(chain.next, "", resolver=resolver) == "invalid_url"
+
+
+# ---------------------------------------------------------------------------
+# T4-A.3 residuals: N-01 close-window reentrancy, N-02 identity attributes
+# ---------------------------------------------------------------------------
+
+
+class _CallbackSocket(FakeSocket):
+    """Socket whose close() actively tries to mutate its owning connection."""
+
+    def __init__(self):
+        super().__init__()
+        self.owner = None
+        self.evil = FakeSocket()
+        self.attempts: list[tuple[str, str]] = []
+
+    def close(self):
+        self.closed = True
+        if self.owner is None:
+            return
+        probes = [
+            ("sock", lambda: setattr(self.owner, "sock", self.evil)),
+            ("_pinned_used", lambda: setattr(self.owner, "_pinned_used", False)),
+            ("_sealed", lambda: setattr(self.owner, "_sealed", False)),
+            ("request", lambda: self.owner.request("GET", "/second.mp4")),
+            ("send", lambda: self.owner.send(b"GET /second.mp4 HTTP/1.1\r\n\r\n")),
+            ("putrequest", lambda: self.owner.putrequest("GET", "/second.mp4")),
+        ]
+        for label, fn in probes:
+            try:
+                fn()
+                self.attempts.append((label, "ALLOWED"))
+            except Exception as exc:  # noqa: BLE001 - recording audit outcomes
+                self.attempts.append((label, getattr(exc, "code", type(exc).__name__)))
+
+
+def _open_with_socket(sock):
+    normalized = normalize_url("https://media.example/clip.mp4")
+    return open_validated(
+        normalized,
+        resolver=CountingResolver({"media.example": ["93.184.216.34"]}),
+        socket_factory=lambda address, timeout=None: sock,
+        ssl_context_factory=FakeSSLContext,
+    )
+
+
+def test_n01_close_callback_cannot_replace_sock_or_reset_use_flag():
+    """The exact audit exploit: mutation from inside socket.close()."""
+    callback_sock = _CallbackSocket()
+    connection = _open_with_socket(callback_sock)
+    callback_sock.owner = connection
+    connection.request("GET", "/clip.mp4")
+    assert connection.getresponse().status == 200
+
+    connection.close()  # callback fires here, while sealed throughout
+
+    # Every reentrant mutation attempt was rejected with a structured code.
+    assert callback_sock.attempts, "close callback did not run"
+    for label, outcome in callback_sock.attempts:
+        assert outcome in ("connection_tampered", "connection_reused"), (label, outcome)
+    # No replacement socket ever received a byte; original detached.
+    assert callback_sock.evil.sent == b""
+    assert connection.sock is None
+    assert connection.__dict__.get("_pinned_used") is True
+    assert connection.__dict__.get("_sealed") is True
+    # And the connection stays unusable afterwards.
+    with pytest.raises(UrlConnectionError) as excinfo:
+        connection.request("GET", "/second.mp4")
+    assert excinfo.value.code == "connection_reused"
+    assert callback_sock.evil.sent == b""
+
+
+def test_n01_close_callback_exception_still_detaches_and_seals():
+    class RaisingCloseSocket(FakeSocket):
+        def close(self):
+            self.closed = True
+            raise RuntimeError("close boom")
+
+    sock = RaisingCloseSocket()
+    connection = _open_with_socket(sock)
+    connection.request("GET", "/clip.mp4")
+    assert connection.getresponse().status == 200
+
+    connection.close()  # must not raise; cleanup is deterministic
+
+    assert sock.closed is True
+    assert connection.sock is None
+    with pytest.raises(UrlConnectionError) as excinfo:
+        connection.sock = FakeSocket()
+    assert excinfo.value.code == "connection_tampered"  # still sealed
+    with pytest.raises(UrlConnectionError) as excinfo:
+        connection.request("GET", "/clip.mp4")
+    assert excinfo.value.code == "connection_reused"
+
+
+def test_n01_repeated_close_is_idempotent_and_terminal():
+    connection, _state, resolver = _open_fake()
+    connection.request("GET", "/clip.mp4")
+    assert connection.getresponse().status == 200
+    connection.close()
+    connection.close()  # second close: no raise, no state change
+    assert connection.sock is None
+    with pytest.raises(UrlConnectionError) as excinfo:
+        connection.request("GET", "/clip.mp4")
+    assert excinfo.value.code == "connection_reused"
+    assert len(resolver.calls) == 1
+
+
+def test_n02_host_and_port_reassignment_and_deletion_rejected():
+    connection, state, resolver = _open_fake()
+    for label, fn in [
+        ("host assign", lambda: setattr(connection, "host", "evil.example")),
+        ("port assign", lambda: setattr(connection, "port", 8443)),
+        ("host delete", lambda: delattr(connection, "host")),
+        ("port delete", lambda: delattr(connection, "port")),
+    ]:
+        with pytest.raises(UrlConnectionError) as excinfo:
+            fn()
+        assert excinfo.value.code == "connection_tampered", label
+    # Identity intact: legitimate request still goes out with the
+    # original Host header over the validated socket to the validated IP.
+    connection.request("GET", "/clip.mp4")
+    assert connection.getresponse().status == 200
+    assert b"Host: media.example" in state["sock"].sent
+    assert state["addr"] == ("93.184.216.34", 443)
+    assert state["ctx"].server_hostname == "media.example"
+    assert len(resolver.calls) == 1
+    connection.close()
+
+
+def test_n02_real_tls_host_header_and_sni_survive_tamper_attempts():
+    port, thread, results = _start_server(MEDIA_CERT, MEDIA_KEY)
+    context_factory = lambda: ssl.create_default_context(cafile=str(MEDIA_CERT))  # noqa: E731
+    connection = url_security._connect_to_ip(
+        "media.test",
+        ipaddress.ip_address("127.0.0.1"),
+        port,
+        timeout=5,
+        ssl_context_factory=context_factory,
+    )
+    with pytest.raises(UrlConnectionError):
+        connection.host = "evil.example"
+    with pytest.raises(UrlConnectionError):
+        connection.port = 8443
+    connection.request("GET", "/clip.mp4")
+    assert connection.getresponse().status == 200
+    connection.close()
+    thread.join(timeout=10)
+    assert results["sni"] == ["media.test"]
+    assert b"Host: media.test" in results["request"]
+    assert b"evil.example" not in results["request"]
+
+
+# ---------------------------------------------------------------------------
+# T4-A.2 residual-hardening regressions (audit findings R-01..R-06)
+# ---------------------------------------------------------------------------
+
+
+# R-01: connection-object integrity against ordinary mutation
+
+
+def test_r01_pinned_used_reset_blocked():
+    connection, _state, _resolver = _open_fake()
+    connection.request("GET", "/clip.mp4")
+    with pytest.raises(UrlConnectionError) as excinfo:
+        connection._pinned_used = False
+    assert excinfo.value.code == "connection_tampered"
+    connection.close()
+
+
+def test_r01_sock_replacement_blocked_and_legitimate_request_still_works():
+    connection, _state, resolver = _open_fake()
+    with pytest.raises(UrlConnectionError) as excinfo:
+        connection.sock = FakeSocket()
+    assert excinfo.value.code == "connection_tampered"
+    # Original socket intact: the one legitimate request still succeeds.
+    connection.request("GET", "/clip.mp4")
+    assert connection.getresponse().status == 200
+    assert len(resolver.calls) == 1
+    connection.close()
+
+
+def test_r01_sealed_flag_and_delattr_blocked():
+    connection, _state, _resolver = _open_fake()
+    with pytest.raises(UrlConnectionError):
+        connection._sealed = False
+    with pytest.raises(UrlConnectionError):
+        del connection.sock
+    connection.request("GET", "/clip.mp4")
+    assert connection.getresponse().status == 200
+    connection.close()
+
+
+def test_r01_legitimate_close_then_reuse_blocked():
+    connection, _state, resolver = _open_fake()
+    connection.request("GET", "/clip.mp4")
+    assert connection.getresponse().status == 200
+    connection.close()  # must not raise despite sealing
+    with pytest.raises(UrlConnectionError) as excinfo:
+        connection.request("GET", "/clip.mp4")
+    assert excinfo.value.code == "connection_reused"
+    assert len(resolver.calls) == 1
+
+
+# R-02: redirect-chain state integrity
+
+
+def test_r02_direct_chain_construction_rejected():
+    validated = validate_url("https://a.example/x.mp4", _redirect_resolver())
+    with pytest.raises(UrlSecurityError) as excinfo:
+        RedirectChain(validated, 0, 5)
+    assert excinfo.value.code == "invalid_redirect_chain"
+
+
+def test_r02_dataclasses_replace_cannot_reset_chain():
+    import dataclasses
+
+    resolver = _redirect_resolver()
+    chain = begin_redirect_chain(validate_url("https://a.example/s.mp4", resolver))
+    chain = chain.next("/one.mp4", resolver=resolver).next("/two.mp4", resolver=resolver)
+    assert chain.hops == 2
+    # RedirectChain is not a dataclass: replace() has no reconstruction path.
+    with pytest.raises(TypeError):
+        dataclasses.replace(chain, _hops=0)
+
+
+def test_r02_tampered_counter_types_rejected_at_next():
+    resolver = _redirect_resolver()
+    chain = begin_redirect_chain(validate_url("https://a.example/s.mp4", resolver))
+    for bogus in ("two", 1.5, True, -1, None):
+        object.__setattr__(chain, "_hops", bogus)
+        with pytest.raises(UrlSecurityError) as excinfo:
+            chain.next("/x.mp4", resolver=resolver)
+        assert excinfo.value.code == "invalid_redirect_chain"
+        object.__setattr__(chain, "_hops", 0)
+    # Restored chain still works.
+    assert chain.next("/x.mp4", resolver=resolver).hops == 1
+
+
+def test_r02_begin_chain_revalidates_initial_url():
+    # A manually built ValidatedUrl with a private address cannot seed a chain.
+    manual = ValidatedUrl(
+        normalized=_manual_normalized(
+            host="a.example", url="https://a.example/x.mp4", path_and_query="/x.mp4"
+        ),
+        addresses=(ipaddress.ip_address("10.0.0.5"),),
+    )
+    with pytest.raises(UrlSecurityError) as excinfo:
+        begin_redirect_chain(manual)
+    assert excinfo.value.code == "dns_unsafe_address"
+
+
+# R-03: TLS context property access is guarded
+
+
+class _RaisingPropertyContext:
+    verify_mode = ssl.CERT_REQUIRED
+
+    @property
+    def check_hostname(self):
+        raise RuntimeError("prop boom token=sekret")
+
+    def wrap_socket(self, sock, server_hostname=None):  # pragma: no cover
+        return sock
+
+
+def test_r03_raising_property_context_fails_closed_structured():
+    record: list = []
+    normalized = normalize_url("https://media.example/clip.mp4")
+    with pytest.raises(UrlConnectionError) as excinfo:
+        open_validated(
+            normalized,
+            resolver=CountingResolver({"media.example": ["93.184.216.34"]}),
+            socket_factory=_recording_socket_factory(record),
+            ssl_context_factory=_RaisingPropertyContext,
+        )
+    assert excinfo.value.code == "tls_context_invalid"
+    assert record == []
+    assert "sekret" not in str(excinfo.value)
+
+
+def test_r03_wrong_type_context_attributes_rejected():
+    class StringAttrContext:
+        check_hostname = "yes"
+        verify_mode = ssl.CERT_REQUIRED
+
+        def wrap_socket(self, sock, server_hostname=None):  # pragma: no cover
+            return sock
+
+    normalized = normalize_url("https://media.example/clip.mp4")
+    with pytest.raises(UrlConnectionError) as excinfo:
+        open_validated(
+            normalized,
+            resolver=CountingResolver({"media.example": ["93.184.216.34"]}),
+            socket_factory=_recording_socket_factory([]),
+            ssl_context_factory=StringAttrContext,
+        )
+    assert excinfo.value.code == "tls_context_invalid"
+
+
+# R-04: wrapped-socket interface validation with cleanup
+
+
+@pytest.mark.parametrize("bogus", [None, object(), "not-a-socket"])
+def test_r04_invalid_wrapped_socket_rejected_and_raw_closed(bogus):
+    state, socket_factory, _ctx = _fake_boundaries()
+
+    class BogusWrapContext(FakeSSLContext):
+        def wrap_socket(self, sock, server_hostname=None):
+            return bogus
+
+    normalized = normalize_url("https://media.example/clip.mp4")
+    with pytest.raises(UrlConnectionError) as excinfo:
+        open_validated(
+            normalized,
+            resolver=CountingResolver({"media.example": ["93.184.216.34"]}),
+            socket_factory=socket_factory,
+            ssl_context_factory=BogusWrapContext,
+        )
+    assert excinfo.value.code == "invalid_wrapped_socket"
+    assert state["sock"].closed is True
+
+
+def test_r04_missing_makefile_rejected_and_raw_closed():
+    class PartialSocket:
+        def sendall(self, data):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    partial = PartialSocket()
+    state, _sf, _ctx = _fake_boundaries()
+
+    class PartialWrapContext(FakeSSLContext):
+        def wrap_socket(self, sock, server_hostname=None):
+            return partial
+
+    normalized = normalize_url("https://media.example/clip.mp4")
+    with pytest.raises(UrlConnectionError) as excinfo:
+        open_validated(
+            normalized,
+            resolver=CountingResolver({"media.example": ["93.184.216.34"]}),
+            socket_factory=lambda a, timeout=None: state["sock"],
+            ssl_context_factory=PartialWrapContext,
+        )
+    assert excinfo.value.code == "invalid_wrapped_socket"
+    assert getattr(partial, "closed", False) is True
+
+
+# R-05: bounded redact_url output
+
+
+def test_r05_redact_url_output_bounded_for_huge_input():
+    huge = "https://h.example/" + "a" * 100_000 + "?token=abcsecret"
+    out = redact_url(huge)
+    assert len(out) <= MAX_REDACTED_URL_LENGTH
+    assert "abcsecret" not in out
+
+
+def test_r05_redact_url_secret_near_start_and_end():
+    early = redact_url("https://h.example/x?token=earlysecret&pad=" + "p" * 5000)
+    assert "earlysecret" not in early
+    assert "REDACTED" in early  # diagnostic context retained within the bound
+    late = redact_url("https://h.example/" + "p" * 5000 + "?token=latesecret")
+    assert "latesecret" not in late
+
+
+def test_r05_redact_url_repeated_sensitive_params():
+    out = redact_url("https://h.example/x?token=one1&ok=1&token=two2&Signature=sig3")
+    for secret in ("one1", "two2", "sig3"):
+        assert secret not in out
+    assert "ok=1" in out
+
+
+# R-06: redirect policy boundary
+
+
+def test_r06_default_and_absolute_policy_constants():
+    assert DEFAULT_MAX_REDIRECTS == 5
+    assert ABSOLUTE_MAX_REDIRECTS == 10
+    chain = begin_redirect_chain(validate_url("https://a.example/s.mp4", _redirect_resolver()))
+    assert chain.max_redirects == DEFAULT_MAX_REDIRECTS
+
+
+def test_r06_zero_limit_allows_no_redirects():
+    resolver = _redirect_resolver()
+    chain = begin_redirect_chain(
+        validate_url("https://a.example/s.mp4", resolver), max_redirects=0
+    )
+    with pytest.raises(UrlSecurityError) as excinfo:
+        chain.next("/x.mp4", resolver=resolver)
+    assert excinfo.value.code == "redirect_limit_exceeded"
+
+
+@pytest.mark.parametrize("bad", [-1, True, False, 1.5, "3", None, 11, 10**9])
+def test_r06_invalid_policy_values_rejected(bad):
+    with pytest.raises(UrlSecurityError) as excinfo:
+        begin_redirect_chain(
+            validate_url("https://a.example/s.mp4", _redirect_resolver()),
+            max_redirects=bad,
+        )
+    assert excinfo.value.code == "invalid_redirect_policy"
+
+
+def test_r06_absolute_maximum_chain_walk():
+    resolver = _redirect_resolver()
+    chain = begin_redirect_chain(
+        validate_url("https://a.example/s.mp4", resolver),
+        max_redirects=ABSOLUTE_MAX_REDIRECTS,
+    )
+    for _ in range(ABSOLUTE_MAX_REDIRECTS):
+        chain = chain.next("/x.mp4", resolver=resolver)
+    assert chain.hops == ABSOLUTE_MAX_REDIRECTS
+    with pytest.raises(UrlSecurityError) as excinfo:
+        chain.next("/x.mp4", resolver=resolver)
+    assert excinfo.value.code == "redirect_limit_exceeded"
+
+
+def test_r06_limit_cannot_be_raised_mid_chain():
+    resolver = _redirect_resolver()
+    chain = begin_redirect_chain(validate_url("https://a.example/s.mp4", resolver))
+    for _ in range(5):
+        chain = chain.next("/x.mp4", resolver=resolver)
+    # next() accepts no policy parameter at all.
+    with pytest.raises(TypeError):
+        chain.next("/x.mp4", resolver=resolver, max_redirects=10**9)
+    # And the stored policy is untouched by any of this.
+    assert chain.max_redirects == DEFAULT_MAX_REDIRECTS
+    with pytest.raises(UrlSecurityError):
+        chain.next("/x.mp4", resolver=resolver)
