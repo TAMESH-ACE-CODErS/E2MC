@@ -597,3 +597,197 @@ def test_redirect_policy_validation_at_operation_start(tmp_path, bad_redirects):
             connector=lambda v: None,
         )
     assert _remaining_files(tmp_path) == []
+
+
+# ---------------------------------------------------------------------------
+# T4-B1a.1 audit remediations (A-01..A-04)
+# ---------------------------------------------------------------------------
+
+
+def test_a01_slow_trickle_hits_total_deadline_and_cleans_up(tmp_path):
+    """Deadline must trip under steady trickle (audit probe: it did not)."""
+
+    def handler(conn):
+        conn.sendall(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )
+        try:
+            for _ in range(400):
+                conn.sendall(b"40\r\n" + b"x" * 64 + b"\r\n")
+                time.sleep(0.03)
+        except OSError:
+            pass
+
+    with _TlsServer({"/clip.mp4": handler}) as server:
+        started = time.monotonic()
+        with pytest.raises(DownloadError) as excinfo:
+            download_direct_media(
+                _validated(),
+                tmp_path,
+                limits=_limits(read_timeout=5, total_deadline_seconds=0.6),
+                connector=_connector_to(server),
+            )
+        elapsed = time.monotonic() - started
+    assert excinfo.value.code == "total_deadline_exceeded"
+    assert elapsed < 3.0  # did not wait for the 5s read timeout or the trickle
+    assert _remaining_files(tmp_path) == []
+
+
+def test_a01_stall_before_headers_classifies_as_deadline_not_read_timeout(tmp_path):
+    def handler(conn):
+        time.sleep(1.5)  # headers arrive after the 0.4s deadline
+
+    with _TlsServer({"/clip.mp4": handler}) as server:
+        started = time.monotonic()
+        with pytest.raises(DownloadError) as excinfo:
+            download_direct_media(
+                _validated(),
+                tmp_path,
+                limits=_limits(read_timeout=10, total_deadline_seconds=0.4),
+                connector=_connector_to(server),
+            )
+        elapsed = time.monotonic() - started
+    assert excinfo.value.code == "total_deadline_exceeded"
+    assert elapsed < 2.0
+    assert _remaining_files(tmp_path) == []
+
+
+def test_a02_cancellation_during_blocked_read_is_observed_and_classified(tmp_path):
+    """Cancel set mid-stall surfaces as cancelled within one bounded read."""
+    first_sent = threading.Event()
+    release = threading.Event()
+
+    def handler(conn):
+        conn.sendall(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )
+        conn.sendall(b"2\r\nhi\r\n")
+        first_sent.set()
+        release.wait(timeout=15)
+        try:
+            conn.sendall(b"0\r\n\r\n")
+        except OSError:
+            pass
+
+    cancelled = threading.Event()
+    outcome: dict = {}
+
+    def run():
+        try:
+            download_direct_media(
+                _validated(),
+                tmp_path,
+                limits=_limits(read_timeout=1.0, total_deadline_seconds=60),
+                cancel_check=cancelled.is_set,
+                connector=_connector_to(server),
+            )
+            outcome["result"] = "ok"
+        except DownloadError as exc:
+            outcome["code"] = exc.code
+
+    with _TlsServer({"/clip.mp4": handler}) as server:
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        assert first_sent.wait(timeout=10)
+        cancelled.set()
+        cancel_at = time.monotonic()
+        release.set()
+        thread.join(timeout=10)
+        latency = time.monotonic() - cancel_at
+    assert not thread.is_alive()
+    assert outcome.get("code") == "cancelled"  # not read_timeout
+    assert latency < 1.5  # bounded by the 1.0s read interval, not the stall
+    assert _remaining_files(tmp_path) == []
+
+
+def test_a02_cancel_callback_exception_is_secret_safe(tmp_path):
+    def bad_cancel():
+        raise RuntimeError("cancel boom token=sekret-xyz")
+
+    routes = {"/clip.mp4": lambda c: _send_response(c, body=PAYLOAD)}
+    with _TlsServer(routes) as server:
+        with pytest.raises(DownloadError) as excinfo:
+            download_direct_media(
+                _validated(),
+                tmp_path,
+                limits=_limits(),
+                cancel_check=bad_cancel,
+                connector=_connector_to(server),
+            )
+    assert excinfo.value.code == "internal_download_error"
+    assert "sekret-xyz" not in str(excinfo.value)
+    assert _remaining_files(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "te_value",
+    ["gzip", "gzip, chunked", "chunked, gzip", "chunked, chunked", "", "chunked;", "br"],
+)
+def test_a03_unsupported_transfer_encodings_rejected(tmp_path, te_value):
+    def handler(conn):
+        head = (
+            "HTTP/1.1 200 OK\r\n"
+            f"Transfer-Encoding: {te_value}\r\n"
+            "Connection: close\r\n\r\n"
+        )
+        conn.sendall(head.encode() + PAYLOAD)
+
+    with _TlsServer({"/clip.mp4": handler}) as server:
+        with pytest.raises(DownloadError) as excinfo:
+            download_direct_media(
+                _validated(), tmp_path, limits=_limits(), connector=_connector_to(server)
+            )
+    assert excinfo.value.code == "invalid_response"
+    assert _remaining_files(tmp_path) == []
+
+
+def test_a03_duplicate_transfer_encoding_headers_rejected(tmp_path):
+    def handler(conn):
+        conn.sendall(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n" + PAYLOAD
+        )
+
+    with _TlsServer({"/clip.mp4": handler}) as server:
+        with pytest.raises(DownloadError) as excinfo:
+            download_direct_media(
+                _validated(), tmp_path, limits=_limits(), connector=_connector_to(server)
+            )
+    assert excinfo.value.code == "invalid_response"
+
+
+@pytest.mark.parametrize(
+    "field,bad",
+    [
+        ("connect_timeout", float("inf")),
+        ("connect_timeout", float("-inf")),
+        ("connect_timeout", float("nan")),
+        ("read_timeout", float("inf")),
+        ("read_timeout", float("-inf")),
+        ("read_timeout", float("nan")),
+        ("total_deadline_seconds", float("inf")),
+        ("total_deadline_seconds", float("-inf")),
+        ("total_deadline_seconds", float("nan")),
+        ("read_timeout", 0),
+        ("connect_timeout", -1.0),
+        ("total_deadline_seconds", "30"),
+        ("read_timeout", True),
+    ],
+)
+def test_a04_nonfinite_and_malformed_limits_rejected_before_io(tmp_path, field, bad):
+    connector_calls: list = []
+
+    def spy_connector(validated):
+        connector_calls.append(validated)
+        raise AssertionError("connector must not be called for invalid limits")
+
+    with pytest.raises(ValueError):
+        download_direct_media(
+            _validated(),
+            tmp_path,
+            limits=_limits(**{field: bad}),
+            connector=spy_connector,
+        )
+    assert connector_calls == []  # validation precedes all I/O
+    assert _remaining_files(tmp_path) == []
+    assert list(tmp_path.rglob(".dl-*")) == []  # not even staging was created

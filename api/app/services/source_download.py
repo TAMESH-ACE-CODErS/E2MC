@@ -19,7 +19,13 @@ Security contract (all enforced here, on top of T4-A):
   are closed on every path;
 - bytes are counted as streamed (headers are hints only), capped at
   ``max_bytes``, bounded by a monotonic total deadline and a per-read
-  socket timeout, and cancellable cooperatively between reads;
+  socket timeout, and cancellable cooperatively between reads. Reads
+  use ``read1`` (at most one chunk / one underlying read per call) with
+  the socket timeout recomputed as ``min(read_timeout, remaining
+  deadline)`` before every blocking read, so neither a trickling
+  server nor a stalled one can starve the deadline or cancellation
+  checks. Cancellation latency is therefore bounded by one read
+  interval (≤ the effective timeout above), never instantaneous;
 - the staging filename is server-generated (``download.part`` inside a
   unique per-operation directory) — URL path components never reach
   the filesystem;
@@ -29,6 +35,7 @@ Security contract (all enforced here, on top of T4-A):
 
 import hashlib
 import http.client
+import math
 import re
 import socket
 import time
@@ -57,7 +64,7 @@ __all__ = [
     "download_direct_media",
 ]
 
-_CHUNK_BYTES = 1024 * 1024
+_CHUNK_BYTES = 64 * 1024
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _USER_AGENT = "E2MC-Ingestion/1.0"
 _CONTENT_TYPE_PATTERN = re.compile(r"^[a-z0-9!#$&^_*.\-+]+/[a-z0-9!#$&^_*.\-+]+$")
@@ -133,8 +140,13 @@ def _require_int(name: str, value, *, minimum: int) -> int:
 
 
 def _require_positive_number(name: str, value) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
-        raise ValueError(f"{name} must be a positive number.")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not value > 0
+    ):
+        raise ValueError(f"{name} must be a finite positive number.")
     return float(value)
 
 
@@ -203,6 +215,12 @@ def download_direct_media(
     must not pass it. Returns only after the file is fully written,
     flushed, and closed; every failure removes the partial file and
     raises ``DownloadError``.
+
+    Cancellation is cooperative: it is observed between bounded reads,
+    so worst-case latency after the callback turns true is one read
+    interval — at most ``min(read_timeout, remaining deadline)`` plus
+    scheduler granularity — never instantaneous, and never more than
+    the configured read timeout.
 
     Duration/media validity are NOT established here: the caller must
     probe ``result.staging_path`` (e.g. ffprobe) before publishing.
@@ -291,7 +309,7 @@ def _download_into(
                 except UrlSecurityError as exc:
                     raise _map_url_error(exc, redirect=chain.hops > 0) from exc
 
-                _apply_read_timeout(connection, limits.read_timeout)
+                _apply_read_timeout(connection, _effective_timeout(limits, deadline))
                 try:
                     connection.request(
                         "GET",
@@ -303,9 +321,7 @@ def _download_into(
                     )
                     response = connection.getresponse()
                 except (socket.timeout, TimeoutError) as exc:
-                    raise DownloadError(
-                        "read_timeout", "Timed out waiting for the server response."
-                    ) from exc
+                    raise _timeout_error(exc, deadline, cancel_check) from exc
                 except (http.client.HTTPException, OSError) as exc:
                     raise DownloadError(
                         "invalid_response", "The server response could not be read."
@@ -329,6 +345,7 @@ def _download_into(
                         "http_status", f"The server responded with status {status}."
                     )
 
+                _validate_transfer_encoding(response)
                 encoding = response.getheader("Content-Encoding")
                 if encoding is not None and encoding.strip().lower() not in ("", "identity"):
                     raise DownloadError(
@@ -344,20 +361,21 @@ def _download_into(
                 while True:
                     if cancel_check is not None and cancel_check():
                         raise DownloadError("cancelled", "Download cancelled.")
-                    if time.monotonic() > deadline:
-                        raise DownloadError(
-                            "total_deadline_exceeded", "Download exceeded its time limit."
-                        )
+                    _apply_read_timeout(connection, _effective_timeout(limits, deadline))
                     try:
-                        chunk = response.read(_CHUNK_BYTES)
+                        # read1 returns after at most one chunk / one
+                        # underlying read, so deadline+cancellation checks
+                        # run between trickle bursts instead of starving
+                        # inside one accumulating read() (A-01/A-02).
+                        chunk = response.read1(_CHUNK_BYTES)
                     except (socket.timeout, TimeoutError) as exc:
-                        raise DownloadError(
-                            "read_timeout", "Timed out waiting for the server response."
-                        ) from exc
+                        raise _timeout_error(exc, deadline, cancel_check) from exc
                     except (http.client.HTTPException, OSError) as exc:
                         raise DownloadError(
                             "invalid_response", "The server response could not be read."
                         ) from exc
+                    if cancel_check is not None and cancel_check():
+                        raise DownloadError("cancelled", "Download cancelled.")
                     if not chunk:
                         break
                     total += len(chunk)
@@ -372,6 +390,10 @@ def _download_into(
                         raise DownloadError(
                             "disk_write_failed", "Writing the downloaded file failed."
                         ) from exc
+                if time.monotonic() >= deadline:
+                    raise DownloadError(
+                        "total_deadline_exceeded", "Download exceeded its time limit."
+                    )
                 # http.client's bounded read() returns partial data silently
                 # on truncation; the declared length is the only witness.
                 if declared_length is not None and total != declared_length:
@@ -423,6 +445,60 @@ def _download_into(
                 out.close()
             except Exception:
                 pass
+
+
+def _effective_timeout(limits: DownloadLimits, deadline: float) -> float:
+    """Socket timeout for the next blocking read: min(read, remaining).
+
+    Raises the deadline error when the budget is already spent, so a
+    read that starts before the deadline cannot run past it by more
+    than the scheduler granularity of one bounded read1.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise DownloadError(
+            "total_deadline_exceeded", "Download exceeded its time limit."
+        )
+    return min(float(limits.read_timeout), remaining)
+
+
+def _timeout_error(exc: BaseException, deadline: float, cancel_check) -> DownloadError:
+    """Classify a blocking-read timeout deterministically (A-01/A-02).
+
+    Precedence: cancellation (re-checked at the moment the timeout
+    fires) > total deadline > ordinary read timeout. A raising
+    cancel_check propagates to the outer handler, which normalizes it
+    to a secret-safe internal error.
+    """
+    if cancel_check is not None and cancel_check():
+        return DownloadError("cancelled", "Download cancelled.")
+    if time.monotonic() >= deadline:
+        return DownloadError(
+            "total_deadline_exceeded", "Download exceeded its time limit."
+        )
+    return DownloadError(
+        "read_timeout", "Timed out waiting for the server response."
+    )
+
+
+def _validate_transfer_encoding(response) -> None:
+    """Accept exactly one framing: a sole ``chunked`` transfer coding.
+
+    ``http.client`` only implements chunked framing; any other final
+    coding (gzip, compress, deflate…), duplicated chunked, empty or
+    malformed values are ambiguous and rejected fail-closed (A-03).
+    ``getheader`` combines duplicate headers with ", ", which the
+    split below naturally exposes.
+    """
+    raw = response.getheader("Transfer-Encoding")
+    if raw is None:
+        return
+    codings = [part.strip().lower() for part in raw.split(",")]
+    if codings != ["chunked"]:
+        raise DownloadError(
+            "invalid_response",
+            "The server used a transfer encoding that is not accepted.",
+        )
 
 
 def _apply_read_timeout(connection, read_timeout: float) -> None:
