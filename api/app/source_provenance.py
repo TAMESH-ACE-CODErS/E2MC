@@ -49,6 +49,10 @@ _SENSITIVE_QUERY_KEYS = frozenset(
     }
 )
 
+# Public alias for reuse by the T4 URL-security layer (url_security.py):
+# one canonical sensitive-parameter set, no duplicated vocabulary.
+SENSITIVE_QUERY_KEYS = _SENSITIVE_QUERY_KEYS
+
 # Substrings (after lower-casing and stripping _/-) that mark a metadata
 # key as credential-like. Matching is deliberately broad: legitimate
 # provider metadata has no need for these fields.
