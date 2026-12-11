@@ -75,6 +75,8 @@ One-tap launcher (Windows) — starts backend and frontend together, opens the b
 .\E2MC.cmd          # or double-click it / E2MC.exe
 ```
 
+If the frontend production build is missing or incomplete, the launcher runs `next build` in `web/` first and serves the result with `next start`; a failed build aborts startup before the backend starts. Use `.\E2MC.exe --dev` to force `next dev` instead.
+
 Or run the services separately.
 
 Backend (port 8000):
