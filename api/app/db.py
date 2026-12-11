@@ -104,3 +104,47 @@ def ensure_highlight_columns(engine) -> None:
             connection.execute(
                 text("ALTER TABLE highlight_analyses ADD COLUMN ai_candidate_count INTEGER")
             )
+
+
+# (column name, SQL type/default) for T2-A source provenance. Types match
+# the SourceAnalysis model; provider_metadata_json carries a DEFAULT so
+# pre-existing rows read as {} instead of NULL.
+_SOURCE_PROVENANCE_COLUMNS = (
+    ("origin_type", "VARCHAR(32)"),
+    ("provider", "VARCHAR(64)"),
+    ("provider_id", "VARCHAR(255)"),
+    ("submitted_url", "TEXT"),
+    ("resolved_url", "TEXT"),
+    ("rights_basis", "VARCHAR(32)"),
+    ("rights_confirmed_at", "DATETIME"),
+    ("provider_metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
+)
+
+
+def ensure_source_provenance_columns(engine) -> None:
+    """Add T2-A provenance columns to pre-existing source_analyses tables.
+
+    create_all() never alters existing tables, so columns added after a
+    database exists are applied here idempotently via PRAGMA checks,
+    inside one transaction. Existing rows are never modified or deleted:
+    provenance stays NULL (read as local_upload) until a future ingestion
+    path records it.
+    """
+    if not engine.url.get_dialect().name.startswith("sqlite"):
+        return
+    with engine.begin() as connection:
+        existing = {
+            row[1]
+            for row in connection.execute(text("PRAGMA table_info(source_analyses)"))
+        }
+        if not existing:
+            return  # table created fresh from the model instead
+        for name, ddl in _SOURCE_PROVENANCE_COLUMNS:
+            if name not in existing:
+                connection.execute(text(f"ALTER TABLE source_analyses ADD COLUMN {name} {ddl}"))
+        connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_source_provider_ref "
+                "ON source_analyses (project_id, provider, provider_id)"
+            )
+        )

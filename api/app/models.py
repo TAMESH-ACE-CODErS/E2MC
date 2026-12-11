@@ -17,6 +17,30 @@ def new_id() -> str:
     return uuid.uuid4().hex
 
 
+# --- T2 domain vocabularies -------------------------------------------------
+# Canonical enumerated values for the columns/models below. Validation
+# lives in schemas/services; the database stores plain strings, matching
+# the existing status/phase convention (no CHECK constraints anywhere).
+
+SOURCE_ORIGIN_TYPES = ("local_upload", "direct_media_url", "platform_provider")
+RIGHTS_BASES = ("own_content", "licensed", "public_domain", "creative_commons", "other_permission")
+AUTOMATION_OUTPUT_TYPES = ("shorts", "long_form", "compilation")
+AUTOMATION_RUN_STATUSES = (
+    "QUEUED",
+    "RESOLVING",
+    "INGESTING",
+    "ANALYZING",
+    "SELECTING",
+    "RENDERING",
+    "QUALITY_CHECK",
+    "REVIEW",
+    "COMPLETED",
+    "FAILED",
+    "CANCELLED",
+)
+AUTOMATION_SCHEMA_VERSION = 1
+
+
 class Project(Base):
     __tablename__ = "projects"
 
@@ -33,6 +57,12 @@ class Project(Base):
     assets = relationship("Asset", back_populates="project", cascade="all, delete-orphan")
     source_analyses = relationship(
         "SourceAnalysis", back_populates="project", cascade="all, delete-orphan"
+    )
+    automation_profiles = relationship(
+        "AutomationProfile", back_populates="project", cascade="all, delete-orphan"
+    )
+    automation_runs = relationship(
+        "AutomationRun", back_populates="project", cascade="all, delete-orphan"
     )
 
 
@@ -89,6 +119,9 @@ class SourceAnalysis(Base):
     # Existing databases get the same index via ensure_source_dedup_index().
     __table_args__ = (
         Index("uq_source_project_sha", "project_id", "sha256", unique=True),
+        # T2-A provenance lookup (provider reference dedup is enforced by
+        # the future ingestion stage; this index only accelerates draws).
+        Index("ix_source_provider_ref", "project_id", "provider", "provider_id"),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
@@ -103,6 +136,18 @@ class SourceAnalysis(Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     cancel_requested: Mapped[bool] = mapped_column(default=False, nullable=False)
     analysis_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # T2-A ingestion provenance (additive; pre-T2 rows read NULL and are
+    # presented as local_upload — see routers/sources._summary). Kept
+    # separate from status/phase: provenance never implies the media was
+    # processed, and a public URL is never proof of reuse permission.
+    origin_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    provider_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    submitted_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    resolved_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rights_basis: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    rights_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    provider_metadata_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -358,3 +403,78 @@ class JobConfig(Base):
     config_json: Mapped[str] = mapped_column(Text, nullable=False)
 
     job = relationship("Job", back_populates="config")
+
+
+class AutomationProfile(Base):
+    """Reusable saved automation settings for one project (T2-B).
+
+    A profile is configuration only — storing one produces no content and
+    starts no work (execution orchestration is a later stage). Output
+    kinds, counts, durations and edit-profile references are validated
+    in schemas/services before they reach these JSON columns.
+    """
+
+    __tablename__ = "automation_profiles"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    enabled: Mapped[bool] = mapped_column(default=True, nullable=False)
+    outputs_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    output_counts_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    min_duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    theme: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    audience: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    language: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    edit_profile_ids_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    schema_version: Mapped[int] = mapped_column(
+        Integer, default=AUTOMATION_SCHEMA_VERSION, nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+    project = relationship("Project", back_populates="automation_profiles")
+
+
+class AutomationRun(Base):
+    """One durable end-to-end automation attempt (T2-C, foundation only).
+
+    The row records intent and lifecycle; no worker consumes it yet.
+    ``config_snapshot_json`` freezes the requested configuration at
+    creation so later profile edits never rewrite history. Lifecycle
+    transitions are validated by ``services.automation_service``; the
+    underlying source/highlight/clip lifecycles are unaffected.
+    """
+
+    __tablename__ = "automation_runs"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    profile_id: Mapped[str | None] = mapped_column(
+        ForeignKey("automation_profiles.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    source_analysis_id: Mapped[str | None] = mapped_column(
+        ForeignKey("source_analyses.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    status: Mapped[str] = mapped_column(String(20), default="QUEUED", nullable=False, index=True)
+    phase: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)
+    config_snapshot_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    schema_version: Mapped[int] = mapped_column(
+        Integer, default=AUTOMATION_SCHEMA_VERSION, nullable=False
+    )
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cancel_requested: Mapped[bool] = mapped_column(default=False, nullable=False)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+    project = relationship("Project", back_populates="automation_runs")

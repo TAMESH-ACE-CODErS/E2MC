@@ -2,21 +2,22 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { ClipQualityPanel } from "@/components/ClipQualityPanel";
 import { StatusChip } from "@/components/StatusChip";
 import { API_BASE, api, ApiError, isAbortError } from "@/lib/api";
 import { formatBytes, formatDate } from "@/lib/format";
 import type { ClipJob, HighlightDetail, SourceSummary } from "@/lib/types";
 
 const PHASE_LABELS: Record<string, string> = {
-  queued: "Queued",
-  probing: "Probing video…",
-  extracting_audio: "Extracting audio…",
-  transcribing: "Transcribing…",
-  detecting_scenes: "Detecting scenes…",
-  finalizing: "Finalizing…",
-  completed: "Completed",
-  failed: "Failed",
-  cancelled: "Cancelled",
+  queued: "Waiting to start",
+  probing: "Inspecting your video…",
+  extracting_audio: "Preparing audio for transcription…",
+  transcribing: "Transcribing speech…",
+  detecting_scenes: "Finding scenes…",
+  finalizing: "Finishing analysis…",
+  completed: "Analysis complete",
+  failed: "Analysis failed",
+  cancelled: "Analysis cancelled",
 };
 
 const ACTIVE_STATUSES = new Set(["QUEUED", "RUNNING"]);
@@ -29,25 +30,30 @@ function formatClock(seconds: number): string {
 }
 
 const HIGHLIGHT_PHASES: Record<string, string> = {
-  queued: "Queued",
-  generating: "Finding candidate moments…",
-  refining: "Reviewing candidates…",
-  finalizing: "Finalizing…",
-  completed: "Completed",
-  failed: "Failed",
-  cancelled: "Cancelled",
+  queued: "Waiting to start",
+  generating: "Finding promising moments…",
+  refining: "Reviewing moments…",
+  finalizing: "Finishing up…",
+  completed: "Moments ready",
+  failed: "Highlight search failed",
+  cancelled: "Highlight search cancelled",
   not_started: "Not started",
 };
 
 const CLIP_PHASES: Record<string, string> = {
-  queued: "Queued",
-  rendering: "Rendering clip…",
-  verifying: "Verifying clip…",
-  finalizing: "Finalizing…",
-  completed: "Completed",
-  failed: "Failed",
-  cancelled: "Cancelled",
+  queued: "Waiting to start",
+  rendering: "Rendering your clip…",
+  verifying: "Checking the finished clip…",
+  finalizing: "Finishing up…",
+  completed: "Clip ready",
+  failed: "Clip generation failed",
+  cancelled: "Clip generation cancelled",
 };
+
+/** Honest profile naming: only the original profile renders today. */
+function profileLabel(profile: string): string {
+  return profile === "original" ? "Original profile" : `${profile} profile`;
+}
 
 function HighlightPanel({ projectId, sourceId }: { projectId: string; sourceId: string }) {
   const [detail, setDetail] = useState<HighlightDetail | null>(null);
@@ -58,6 +64,7 @@ function HighlightPanel({ projectId, sourceId }: { projectId: string; sourceId: 
   const [jobsError, setJobsError] = useState<string | null>(null);
   const [busyClip, setBusyClip] = useState(false);
   const [previewId, setPreviewId] = useState<string | null>(null);
+  const [qualityIds, setQualityIds] = useState<Set<string>>(new Set());
   // In-flight poll requests: starting a new load aborts the previous one,
   // and unmount aborts whatever is still pending, so navigation never
   // surfaces a spurious "failed to load" error.
@@ -132,6 +139,27 @@ function HighlightPanel({ projectId, sourceId }: { projectId: string; sourceId: 
         next.delete(candidateId);
       } else {
         next.add(candidateId);
+      }
+      return next;
+    });
+  }
+
+  function selectAllCandidates() {
+    if (!detail) return;
+    setSelected(new Set(detail.candidates.map((cand) => cand.id)));
+  }
+
+  function clearSelectedCandidates() {
+    setSelected(new Set());
+  }
+
+  function toggleQuality(jobId: string) {
+    setQualityIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(jobId)) {
+        next.delete(jobId);
+      } else {
+        next.add(jobId);
       }
       return next;
     });
@@ -304,7 +332,24 @@ function HighlightPanel({ projectId, sourceId }: { projectId: string; sourceId: 
                     ? `Generate clips (${selected.size})`
                     : "Generate clips"}
               </button>
-              <span className="row-meta">Select candidates to render real MP4 clips.</span>
+              <button
+                className="btn btn-sm btn-ghost"
+                disabled={busyClip || selected.size === detail.candidates.length}
+                onClick={selectAllCandidates}
+              >
+                Select all
+              </button>
+              <button
+                className="btn btn-sm btn-ghost"
+                disabled={busyClip || selected.size === 0}
+                onClick={clearSelectedCandidates}
+              >
+                Clear
+              </button>
+              <span className="row-meta">
+                Tick the moments you want, then generate. Clips render at the source
+                aspect ratio with the Original profile.
+              </span>
             </div>
           )}
           <ol className="highlight-list">
@@ -364,7 +409,7 @@ function HighlightPanel({ projectId, sourceId }: { projectId: string; sourceId: 
                       </div>
                       <div className="highlight-meta">
                         {formatClock(job.requested_start)}–{formatClock(job.requested_end)} ·{" "}
-                        {Math.round(job.requested_duration)}s
+                        {Math.round(job.requested_duration)}s · {profileLabel(job.profile)}
                         {jobActive && ` · ${phaseLabel}`}
                         {job.status === "COMPLETED" && job.output_duration != null && (
                           <>
@@ -409,12 +454,22 @@ function HighlightPanel({ projectId, sourceId }: { projectId: string; sourceId: 
                             >
                               {previewId === job.id ? "Hide preview" : "Preview"}
                             </button>
+                            <button
+                              className="btn btn-sm"
+                              onClick={() => toggleQuality(job.id)}
+                              aria-expanded={qualityIds.has(job.id)}
+                            >
+                              {qualityIds.has(job.id) ? "Hide quality & review" : "Quality & review"}
+                            </button>
                             <a className="btn btn-sm" href={mediaUrl} download>
                               Download
                             </a>
                           </>
                         )}
                       </div>
+                      {job.status === "COMPLETED" && qualityIds.has(job.id) && (
+                        <ClipQualityPanel projectId={projectId} sourceId={sourceId} clipId={job.id} />
+                      )}
                       {previewId === job.id && job.status === "COMPLETED" && mediaUrl && (
                         <video
                           className="clip-video"
@@ -440,6 +495,7 @@ export function SourceVideos({ projectId }: { projectId: string }) {
   const [sources, setSources] = useState<SourceSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [aiEnabled, setAiEnabled] = useState<boolean | null>(null);
@@ -489,9 +545,7 @@ export function SourceVideos({ projectId }: { projectId: string }) {
     return () => clearInterval(timer);
   }, [hasActive, load]);
 
-  async function onUpload(event: React.ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    event.target.value = "";
+  async function handleUploadFile(file: File | undefined) {
     if (!file || uploading) return;
     setUploading(true);
     setError(null);
@@ -503,6 +557,18 @@ export function SourceVideos({ projectId }: { projectId: string }) {
     } finally {
       setUploading(false);
     }
+  }
+
+  function onUpload(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    void handleUploadFile(file);
+  }
+
+  function onDropUpload(event: React.DragEvent) {
+    event.preventDefault();
+    setDragActive(false);
+    void handleUploadFile(event.dataTransfer.files?.[0]);
   }
 
   async function onCancel(source: SourceSummary) {
@@ -549,18 +615,35 @@ export function SourceVideos({ projectId }: { projectId: string }) {
     <section className="panel" aria-label="Source videos">
       <div className="panel-title">
         <h2>Source videos</h2>
-        <label className="btn btn-sm upload-button">
-          {uploading ? "Uploading…" : "Upload video"}
-          <input
-            type="file"
-            accept="video/*,.mkv,.mov,.webm"
-            onChange={onUpload}
-            disabled={uploading}
-            className="visually-hidden"
-            aria-label="Upload source video"
-          />
-        </label>
+        <div
+          className={`upload-drop${dragActive ? " upload-drop-active" : ""}`}
+          onDragOver={(event) => {
+            event.preventDefault();
+            setDragActive(true);
+          }}
+          onDragLeave={() => setDragActive(false)}
+          onDrop={onDropUpload}
+        >
+          <label className="btn btn-sm upload-button">
+            {uploading ? "Uploading…" : "Upload video"}
+            <input
+              type="file"
+              accept="video/*,.mkv,.mov,.webm"
+              onChange={onUpload}
+              disabled={uploading}
+              className="visually-hidden"
+              aria-label="Upload source video"
+            />
+          </label>
+          <span className="field-hint">or drop a video file here</span>
+        </div>
       </div>
+      <p className="notice" style={{ marginBottom: 12 }}>
+        Upload a video you own or are authorized to process. E2MC analyzes it locally —
+        transcribe, find scenes and highlight moments, generate clips, then check quality
+        and approve them. Local file upload is supported today; importing from a web link
+        is not available yet.
+      </p>
 
       {aiEnabled === true && (
         <p className="notice" style={{ marginBottom: 12 }}>

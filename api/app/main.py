@@ -18,11 +18,24 @@ from .db import (
     ensure_clip_active_index,
     ensure_highlight_columns,
     ensure_source_dedup_index,
+    ensure_source_provenance_columns,
 )
 from .disconnects import disconnect_log_filter
 from .media import router as media_router
 from .middleware import OriginGuardMiddleware, RequestSizeLimitMiddleware
-from .routers import assets, clips, highlights, jobs, production, projects, scenes, scripts, sources
+from .routers import (
+    assets,
+    automation_profiles,
+    clips,
+    edit_profiles,
+    highlights,
+    jobs,
+    production,
+    projects,
+    scenes,
+    scripts,
+    sources,
+)
 from .services import ai_service, transcription
 from .services.clip_worker import ClipWorker
 from .services.highlight_worker import HighlightWorker
@@ -45,6 +58,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ensure_source_dedup_index(engine)
     ensure_highlight_columns(engine)
     ensure_clip_active_index(engine)
+    ensure_source_provenance_columns(engine)
     session_factory = build_session_factory(engine)
     worker = JobWorker(session_factory, settings.projects_dir)
     transcriber = transcription.build_transcriber(settings)
@@ -130,6 +144,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(sources.router)
     app.include_router(highlights.router)
     app.include_router(clips.router)
+    app.include_router(automation_profiles.router)
+    app.include_router(edit_profiles.router)
     app.include_router(media_router)
 
     @app.get("/api/health")

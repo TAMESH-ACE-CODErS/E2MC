@@ -27,6 +27,14 @@ export function formatDateOnly(iso: string | null): string {
   });
 }
 
+/** Seconds -> m:ss clock for media ranges (clamped at zero). */
+export function formatClockSeconds(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "—";
   if (bytes < 1024) return `${bytes} B`;

@@ -28,6 +28,10 @@ describe("Projects page", () => {
     expect(await screen.findByRole("link", { name: "Lunar documentary" })).toBeInTheDocument();
     expect(document.querySelector(".row-meta")?.textContent).toContain("5 scenes");
     expect(screen.getByRole("link", { name: "Open" })).toHaveAttribute("href", "/projects/proj1");
+    expect(screen.getByRole("link", { name: "Creator Studio" })).toHaveAttribute(
+      "href",
+      "/projects/proj1/create",
+    );
   });
 
   it("shows an actionable error when the API is unreachable", async () => {

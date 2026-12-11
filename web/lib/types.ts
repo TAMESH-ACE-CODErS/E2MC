@@ -143,6 +143,15 @@ export interface SourceSummary {
   transcript_segments: number | null;
   scene_count: number | null;
   error: string | null;
+  // T2 provenance (additive, optional for older fixtures/payloads).
+  origin_type?: string;
+  provider?: string | null;
+  provider_id?: string | null;
+  submitted_url?: string | null;
+  resolved_url?: string | null;
+  rights_basis?: string | null;
+  rights_confirmed_at?: string | null;
+  provider_metadata?: Record<string, unknown>;
   created_at: string;
   updated_at: string;
 }
@@ -218,4 +227,96 @@ export interface SceneImportPreview {
   mode: string;
   scenes: SceneInfo[];
   total_duration_seconds: number;
+}
+
+// Stage 6.4 QC + editorial review (persisted; QC state is independent of
+// clip render status and review is independent of QC findings).
+export interface ClipQcFinding {
+  code: string;
+  severity: string;
+  message: string;
+  start: number | null;
+  end: number | null;
+}
+
+export interface ClipQc {
+  clip_job_id: string;
+  project_id: string;
+  state: string; // QUEUED | RUNNING | COMPLETED | FAILED (execution lifecycle)
+  status: string | null; // verdict once executed: pass | warn | incomplete
+  qc_version: string | null;
+  findings: ClipQcFinding[];
+  measured: Record<string, unknown>;
+  error: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string;
+}
+
+export type ClipReviewDecision = "PENDING" | "APPROVED" | "REJECTED";
+
+export interface ClipReview {
+  id: string;
+  clip_job_id: string;
+  project_id: string;
+  decision: ClipReviewDecision;
+  rejection_reason: string | null;
+  created_at: string;
+  updated_at: string;
+  decided_at: string | null;
+}
+
+// T2 editing-profile registry entry. `rendering_implemented` is the
+// honest capability signal; only `original` is true today.
+export interface EditProfile {
+  id: string;
+  version: number;
+  display_name: string;
+  category: string;
+  output_kind: string | null;
+  aspect_ratio: string | null;
+  target_width: number | null;
+  target_height: number | null;
+  resolution_policy: string;
+  crop_strategy: string;
+  caption_support: string;
+  audio_processing: string;
+  rendering_implemented: boolean;
+  available: boolean;
+  description: string;
+}
+
+// T2 automation profile: saved configuration only (executes nothing).
+export interface AutomationProfile {
+  id: string;
+  project_id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  outputs: string[];
+  output_counts: Record<string, number>;
+  min_duration_seconds: number | null;
+  max_duration_seconds: number | null;
+  theme: string;
+  audience: string;
+  language: string;
+  edit_profile_ids: string[];
+  schema_version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AutomationProfileInput {
+  name: string;
+  description: string;
+  enabled: boolean;
+  outputs: string[];
+  output_counts: Record<string, number>;
+  min_duration_seconds: number | null;
+  max_duration_seconds: number | null;
+  theme: string;
+  audience: string;
+  language: string;
+  edit_profile_ids: string[];
 }

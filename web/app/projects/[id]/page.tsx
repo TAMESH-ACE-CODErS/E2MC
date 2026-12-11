@@ -2,15 +2,20 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Notice } from "@/components/Notice";
 import { ProjectNav } from "@/components/ProjectNav";
 import { Shell } from "@/components/Shell";
 import { StatusChip } from "@/components/StatusChip";
-import { api, ApiError } from "@/lib/api";
+import { api, ApiError, isAbortError } from "@/lib/api";
 import { formatDate } from "@/lib/format";
 import type { Project, Script } from "@/lib/types";
+
+type SourcesSummary =
+  | { kind: "loading" }
+  | { kind: "error" }
+  | { kind: "ready"; total: number; processing: number; ready: number };
 
 function sceneSummary(project: Project): string {
   const document = project.document as {
@@ -41,6 +46,10 @@ export default function ProjectPage() {
   const [documentError, setDocumentError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [renaming, setRenaming] = useState(false);
+  const [sourcesSummary, setSourcesSummary] = useState<SourcesSummary>({ kind: "loading" });
+  const sourcesAbort = useRef<AbortController | null>(null);
+
+  useEffect(() => () => sourcesAbort.current?.abort(), []);
 
   const loadProject = useCallback(async () => {
     try {
@@ -67,6 +76,45 @@ export default function ProjectPage() {
   useEffect(() => {
     void loadProject();
   }, [loadProject]);
+
+  // Creator Studio card state, derived from the real sources response.
+  // A failed load reports "unavailable" — never dressed up as zero.
+  const loadSourcesSummary = useCallback(async () => {
+    sourcesAbort.current?.abort();
+    const controller = new AbortController();
+    sourcesAbort.current = controller;
+    try {
+      const list = await api.listSources(id, controller.signal);
+      if (!Array.isArray(list)) {
+        setSourcesSummary({ kind: "error" });
+        return;
+      }
+      setSourcesSummary({
+        kind: "ready",
+        total: list.length,
+        processing: list.filter((s) => s.status === "QUEUED" || s.status === "RUNNING").length,
+        ready: list.filter((s) => s.status === "COMPLETED").length,
+      });
+    } catch (err) {
+      if (isAbortError(err)) return;
+      setSourcesSummary({ kind: "error" });
+    }
+  }, [id]);
+
+  useEffect(() => {
+    void loadSourcesSummary();
+  }, [loadSourcesSummary]);
+
+  const studioMeta =
+    sourcesSummary.kind === "loading"
+      ? "Loading source status…"
+      : sourcesSummary.kind === "error"
+        ? "Source status unavailable"
+        : sourcesSummary.total === 0
+          ? "No source videos yet"
+          : `${sourcesSummary.total} source ${sourcesSummary.total === 1 ? "video" : "videos"} · ${
+              sourcesSummary.ready
+            } ready${sourcesSummary.processing > 0 ? ` · ${sourcesSummary.processing} processing` : ""}`;
 
   const draftSummary = (() => {
     try {
@@ -224,6 +272,13 @@ export default function ProjectPage() {
                 <h2>Workspace</h2>
               </div>
               <div className="workspace-cards">
+                <Link className="workspace-card" href={`/projects/${id}/create`}>
+                  <span className="workspace-card-title">Creator Studio</span>
+                  <span className="workspace-card-meta">{studioMeta}</span>
+                  <span className="workspace-card-desc">
+                    Upload footage, find highlights, generate clips, and review them.
+                  </span>
+                </Link>
                 <Link className="workspace-card" href={`/projects/${id}/script`}>
                   <span className="workspace-card-title">Script</span>
                   <span className="workspace-card-meta">
@@ -254,6 +309,14 @@ export default function ProjectPage() {
                     Documentary {documentStats.documentarySeconds}s · Short {documentStats.shortSeconds}s
                   </span>
                   <span className="workspace-card-desc">Render, review outputs, tune the short.</span>
+                </Link>
+                <Link className="workspace-card" href={`/projects/${id}/automations`}>
+                  <span className="workspace-card-title">Automation</span>
+                  <span className="workspace-card-meta">Saved profile settings</span>
+                  <span className="workspace-card-desc">
+                    Configure reusable settings for future automated runs. Profiles don’t
+                    execute anything yet.
+                  </span>
                 </Link>
               </div>
             </section>

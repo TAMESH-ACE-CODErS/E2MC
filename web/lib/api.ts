@@ -1,6 +1,13 @@
 import type {
   AiStatus,
   Asset,
+  AutomationProfile,
+  AutomationProfileInput,
+  ClipJob,
+  ClipQc,
+  ClipReview,
+  EditProfile,
+  HighlightDetail,
   Job,
   Preflight,
   Project,
@@ -10,8 +17,6 @@ import type {
   SceneList,
   Script,
   ScriptAssistResponse,
-  ClipJob,
-  HighlightDetail,
   SourceSummary,
   StoryboardAssistResponse,
   StoryboardSceneProposal,
@@ -243,6 +248,56 @@ export const api = {
       `/api/projects/${projectId}/sources/${sourceId}/highlights/clips/${clipJobId}/retry`,
       { method: "POST" },
     ),
+  // Stage 6.4: persisted advisory QC + editorial review. Both are
+  // independent of render status; review requires completed QC (backend
+  // enforces with 409, surfaced verbatim to the user).
+  getClipQc: (projectId: string, sourceId: string, clipJobId: string, signal?: AbortSignal) =>
+    request<ClipQc>(
+      `/api/projects/${projectId}/sources/${sourceId}/highlights/clips/${clipJobId}/qc`,
+      { signal },
+    ),
+  getClipReview: (projectId: string, sourceId: string, clipJobId: string, signal?: AbortSignal) =>
+    request<ClipReview>(
+      `/api/projects/${projectId}/sources/${sourceId}/highlights/clips/${clipJobId}/review`,
+      { signal },
+    ),
+  approveClip: (projectId: string, sourceId: string, clipJobId: string) =>
+    request<ClipReview>(
+      `/api/projects/${projectId}/sources/${sourceId}/highlights/clips/${clipJobId}/review/approve`,
+      { method: "POST", body: JSON.stringify({}) },
+    ),
+  rejectClip: (projectId: string, sourceId: string, clipJobId: string, reason?: string) =>
+    request<ClipReview>(
+      `/api/projects/${projectId}/sources/${sourceId}/highlights/clips/${clipJobId}/review/reject`,
+      {
+        method: "POST",
+        body: JSON.stringify(reason?.trim() ? { reason: reason.trim() } : {}),
+      },
+    ),
+  // T2/T3: editing-profile registry (read-only) + automation profiles
+  // (saved settings storage; executing a profile does not exist yet).
+  listEditProfiles: (signal?: AbortSignal) =>
+    request<EditProfile[]>("/api/edit-profiles", { signal }),
+  listAutomationProfiles: (projectId: string, signal?: AbortSignal) =>
+    request<AutomationProfile[]>(`/api/projects/${projectId}/automation-profiles`, { signal }),
+  createAutomationProfile: (projectId: string, payload: AutomationProfileInput) =>
+    request<AutomationProfile>(`/api/projects/${projectId}/automation-profiles`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateAutomationProfile: (
+    projectId: string,
+    profileId: string,
+    payload: Partial<AutomationProfileInput>,
+  ) =>
+    request<AutomationProfile>(
+      `/api/projects/${projectId}/automation-profiles/${profileId}`,
+      { method: "PATCH", body: JSON.stringify(payload) },
+    ),
+  deleteAutomationProfile: (projectId: string, profileId: string) =>
+    sendNoContent(`/api/projects/${projectId}/automation-profiles/${profileId}`, {
+      method: "DELETE",
+    }),
   listAssets: (projectId: string) => request<Asset[]>(`/api/projects/${projectId}/assets`),
   deleteAsset: (projectId: string, filename: string) =>
     sendNoContent(`/api/projects/${projectId}/assets/${encodeURIComponent(filename)}`, {

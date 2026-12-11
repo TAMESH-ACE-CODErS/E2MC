@@ -201,6 +201,9 @@ export default function ProjectsPage() {
               </div>
               <StatusChip status={project.status} />
               <div className="row-actions">
+                <Link className="btn btn-sm btn-ghost" href={`/projects/${project.id}/create`}>
+                  Creator Studio
+                </Link>
                 <Link className="btn btn-sm" href={`/projects/${project.id}`}>
                   Open
                 </Link>

@@ -44,6 +44,29 @@ describe("Project details page", () => {
     expect(production.some((link) => link.getAttribute("href") === "/projects/proj1/production")).toBe(true);
   });
 
+  it("shows real source counts on the Creator Studio card", async () => {
+    const sources = [
+      { id: "s1", status: "COMPLETED" },
+      { id: "s2", status: "COMPLETED" },
+      { id: "s3", status: "RUNNING" },
+    ];
+    routedFetch([
+      ["/sources", () => jsonResponse(sources)],
+      ["/api/projects/proj1", () => jsonResponse(project)],
+    ]);
+    render(<ProjectPage />);
+    expect(await screen.findByText(/3 source videos · 2 ready · 1 processing/)).toBeInTheDocument();
+  });
+
+  it("reports unavailable source status instead of inventing zeroes", async () => {
+    routedFetch([
+      ["/sources", () => jsonResponse({ detail: "boom" }, 500)],
+      ["/api/projects/proj1", () => jsonResponse(project)],
+    ]);
+    render(<ProjectPage />);
+    expect(await screen.findByText("Source status unavailable")).toBeInTheDocument();
+  });
+
   it("shows a not-found state for invalid project ids", async () => {
     routedFetch([["/api/projects/proj1", () => jsonResponse({ detail: "Project not found." }, 404)]]);
     render(<ProjectPage />);

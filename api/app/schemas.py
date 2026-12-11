@@ -1,9 +1,13 @@
 """Request/response schemas."""
 
+import re
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
+
+from .edit_profiles import validate_edit_profile_ids
+from .models import AUTOMATION_OUTPUT_TYPES
 
 
 def _utc_iso(value: datetime | None) -> str | None:
@@ -161,12 +165,26 @@ class SourceSummaryOut(BaseModel):
     transcript_segments: Optional[int] = None
     scene_count: Optional[int] = None
     error: Optional[str] = None
+    # T2-A ingestion provenance (additive; pre-T2 local uploads report
+    # origin_type="local_upload" with empty provenance).
+    origin_type: str = "local_upload"
+    provider: Optional[str] = None
+    provider_id: Optional[str] = None
+    submitted_url: Optional[str] = None
+    resolved_url: Optional[str] = None
+    rights_basis: Optional[str] = None
+    rights_confirmed_at: Optional[datetime] = None
+    provider_metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     updated_at: datetime
 
     @field_serializer("created_at", "updated_at")
     def _serialize_times(self, value: datetime) -> str:
         return _utc_iso(value)
+
+    @field_serializer("rights_confirmed_at")
+    def _serialize_rights_time(self, value: Optional[datetime]) -> Optional[str]:
+        return _utc_iso(value) if value is not None else None
 
 
 class SourceDetailOut(SourceSummaryOut):
@@ -398,3 +416,176 @@ class SceneImportPreview(BaseModel):
 class ShortUpdate(BaseModel):
     source_scene_id: Optional[str] = Field(default=None, max_length=64)
     duration_seconds: Optional[float] = Field(default=None, gt=0, le=3600, allow_inf_nan=False)
+
+
+# ---------- T2: automation profiles & editing-profile registry ----------
+
+_LANGUAGE_PATTERN = re.compile(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$")
+
+
+def _validate_profile_fields(values: dict) -> dict:
+    """Shared field validation for profile create/update payloads."""
+    outputs = values.get("outputs")
+    if outputs is not None:
+        seen: set[str] = set()
+        for output in outputs:
+            if output not in AUTOMATION_OUTPUT_TYPES:
+                raise ValueError(f"Invalid output type: {output!r}")
+            if output in seen:
+                raise ValueError(f"Duplicate output type: {output!r}")
+            seen.add(output)
+    counts = values.get("output_counts")
+    if counts is not None:
+        for kind, count in counts.items():
+            if kind not in AUTOMATION_OUTPUT_TYPES:
+                raise ValueError(f"Invalid output count key: {kind!r}")
+            if isinstance(count, bool) or not isinstance(count, int):
+                raise ValueError("output counts must be integers")
+            if count < 0 or count > 100:
+                raise ValueError("output counts must be between 0 and 100")
+    language = values.get("language")
+    if language:
+        if not _LANGUAGE_PATTERN.fullmatch(language):
+            raise ValueError("language must be a language tag such as 'en' or 'en-US'")
+    edit_profile_ids = values.get("edit_profile_ids")
+    if edit_profile_ids is not None:
+        values["edit_profile_ids"] = validate_edit_profile_ids(edit_profile_ids)
+    return values
+
+
+def _reject_bool_numbers(value):
+    """Booleans must not coerce to 0/1 in numeric profile fields."""
+    if isinstance(value, bool):
+        raise ValueError("Boolean values are not valid numbers here.")
+    if isinstance(value, dict):
+        for item in value.values():
+            if isinstance(item, bool):
+                raise ValueError("Boolean values are not valid numbers here.")
+    return value
+
+
+class AutomationProfileCreate(BaseModel):
+    """Saved automation settings. Configuration only: creating a profile
+    starts no work and produces no content."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("output_counts", "min_duration_seconds", "max_duration_seconds", mode="before")
+    @classmethod
+    def _reject_bools(cls, value):
+        return _reject_bool_numbers(value)
+
+    name: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=2000)
+    enabled: bool = True
+    outputs: list[str] = Field(default_factory=list, max_length=3)
+    output_counts: dict[str, int] = Field(default_factory=dict)
+    min_duration_seconds: Optional[float] = Field(default=None, gt=0, le=86400, allow_inf_nan=False)
+    max_duration_seconds: Optional[float] = Field(default=None, gt=0, le=86400, allow_inf_nan=False)
+    theme: str = Field(default="", max_length=2000)
+    audience: str = Field(default="", max_length=500)
+    language: str = Field(default="", max_length=35)
+    edit_profile_ids: list[str] = Field(default_factory=list, max_length=32)
+
+    @model_validator(mode="after")
+    def _validate_fields(self) -> "AutomationProfileCreate":
+        values = _validate_profile_fields(
+            {
+                "outputs": self.outputs,
+                "output_counts": self.output_counts,
+                "language": self.language,
+                "edit_profile_ids": list(self.edit_profile_ids),
+            }
+        )
+        self.edit_profile_ids = values["edit_profile_ids"]
+        if (
+            self.min_duration_seconds is not None
+            and self.max_duration_seconds is not None
+            and self.min_duration_seconds > self.max_duration_seconds
+        ):
+            raise ValueError("min_duration_seconds must not exceed max_duration_seconds")
+        return self
+
+
+class AutomationProfileUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("output_counts", "min_duration_seconds", "max_duration_seconds", mode="before")
+    @classmethod
+    def _reject_bools(cls, value):
+        return _reject_bool_numbers(value)
+
+    name: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    description: Optional[str] = Field(default=None, max_length=2000)
+    enabled: Optional[bool] = None
+    outputs: Optional[list[str]] = Field(default=None, max_length=3)
+    output_counts: Optional[dict[str, int]] = None
+    min_duration_seconds: Optional[float] = Field(default=None, gt=0, le=86400, allow_inf_nan=False)
+    max_duration_seconds: Optional[float] = Field(default=None, gt=0, le=86400, allow_inf_nan=False)
+    theme: Optional[str] = Field(default=None, max_length=2000)
+    audience: Optional[str] = Field(default=None, max_length=500)
+    language: Optional[str] = Field(default=None, max_length=35)
+    edit_profile_ids: Optional[list[str]] = Field(default=None, max_length=32)
+
+    @model_validator(mode="after")
+    def _validate_fields(self) -> "AutomationProfileUpdate":
+        provided = {
+            field: getattr(self, field)
+            for field in ("outputs", "output_counts", "language", "edit_profile_ids")
+            if getattr(self, field) is not None
+        }
+        values = _validate_profile_fields(provided)
+        if "edit_profile_ids" in values:
+            self.edit_profile_ids = values["edit_profile_ids"]
+        if (
+            self.min_duration_seconds is not None
+            and self.max_duration_seconds is not None
+            and self.min_duration_seconds > self.max_duration_seconds
+        ):
+            raise ValueError("min_duration_seconds must not exceed max_duration_seconds")
+        return self
+
+
+class AutomationProfileOut(BaseModel):
+    id: str
+    project_id: str
+    name: str
+    description: str
+    enabled: bool
+    outputs: list[str]
+    output_counts: dict[str, int]
+    min_duration_seconds: Optional[float] = None
+    max_duration_seconds: Optional[float] = None
+    theme: str
+    audience: str
+    language: str
+    edit_profile_ids: list[str]
+    schema_version: int
+    created_at: datetime
+    updated_at: datetime
+
+    @field_serializer("created_at", "updated_at")
+    def _serialize_times(self, value: datetime) -> str:
+        return _utc_iso(value)
+
+
+class EditProfileOut(BaseModel):
+    """Registry definition. ``rendering_implemented`` is the honest
+    capability signal: only profiles the engine can render today are
+    true; registered-but-unimplemented profiles say so plainly."""
+
+    id: str
+    version: int
+    display_name: str
+    category: str
+    output_kind: Optional[str] = None
+    aspect_ratio: Optional[str] = None
+    target_width: Optional[int] = None
+    target_height: Optional[int] = None
+    resolution_policy: str
+    crop_strategy: str
+    caption_support: str
+    audio_processing: str
+    rendering_implemented: bool
+    available: bool
+    description: str

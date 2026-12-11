@@ -7,10 +7,12 @@ export function ProjectNav({ projectId }: { projectId: string }) {
   const pathname = usePathname();
   const items = [
     { href: `/projects/${projectId}`, label: "Overview", exact: true },
+    { href: `/projects/${projectId}/create`, label: "Creator Studio" },
     { href: `/projects/${projectId}/script`, label: "Script" },
     { href: `/projects/${projectId}/storyboard`, label: "Storyboard" },
     { href: `/projects/${projectId}/assets`, label: "Assets" },
     { href: `/projects/${projectId}/production`, label: "Production" },
+    { href: `/projects/${projectId}/automations`, label: "Automation" },
   ];
 
   return (

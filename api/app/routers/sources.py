@@ -51,6 +51,12 @@ def _get_source(session: Session, project_id: str, source_id: str) -> SourceAnal
 def _summary(row: SourceAnalysis) -> SourceSummaryOut:
     analysis = json.loads(row.analysis_json) if row.analysis_json else {}
     media = analysis.get("media") or {}
+    try:
+        provider_metadata = json.loads(row.provider_metadata_json or "{}")
+    except (TypeError, ValueError):
+        provider_metadata = {}
+    if not isinstance(provider_metadata, dict):
+        provider_metadata = {}
     return SourceSummaryOut(
         id=row.id,
         filename=row.filename,
@@ -67,6 +73,15 @@ def _summary(row: SourceAnalysis) -> SourceSummaryOut:
         else None,
         scene_count=len(analysis.get("scenes") or []) if analysis else None,
         error=row.error,
+        # Pre-T2 rows have NULL origin_type and read as local uploads.
+        origin_type=row.origin_type or "local_upload",
+        provider=row.provider,
+        provider_id=row.provider_id,
+        submitted_url=row.submitted_url,
+        resolved_url=row.resolved_url,
+        rights_basis=row.rights_basis,
+        rights_confirmed_at=row.rights_confirmed_at,
+        provider_metadata=provider_metadata,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -163,6 +178,7 @@ async def upload_source(
             filename=safe_name,
             size_bytes=total,
             sha256=sha256,
+            origin_type="local_upload",
         )
         session.add(row)
         try:
