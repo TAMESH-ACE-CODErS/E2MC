@@ -14,7 +14,7 @@ records is safe and well-formed.
 import json
 import re
 from typing import Optional
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 # Canonical enumerations live with the models (the domain vocabulary the
 # columns store); imported lazily by callers from there.
@@ -52,6 +52,28 @@ _SENSITIVE_QUERY_KEYS = frozenset(
 # Public alias for reuse by the T4 URL-security layer (url_security.py):
 # one canonical sensitive-parameter set, no duplicated vocabulary.
 SENSITIVE_QUERY_KEYS = _SENSITIVE_QUERY_KEYS
+
+
+def normalize_sensitive_key(key: str) -> str:
+    """Canonical form for sensitive-key comparison (T4-A.1/F-05).
+
+    Percent-decodes, lowercases, and removes every whitespace/underscore/
+    hyphen separator, so ``access_token``, ``Access Token``, ``API-KEY``
+    and ``%61ccess%5Ftoken`` all compare equal to their canonical entry.
+    This is the single rule shared by provenance validation and the
+    URL-security redactors.
+    """
+    return re.sub(r"[\s_-]+", "", unquote(key).strip().lower())
+
+
+_NORMALIZED_SENSITIVE_KEYS = frozenset(
+    normalize_sensitive_key(key) for key in _SENSITIVE_QUERY_KEYS
+)
+
+
+def is_sensitive_query_key(key) -> bool:
+    """True when ``key`` names a signed/credential parameter (canonical rule)."""
+    return isinstance(key, str) and normalize_sensitive_key(key) in _NORMALIZED_SENSITIVE_KEYS
 
 # Substrings (after lower-casing and stripping _/-) that mark a metadata
 # key as credential-like. Matching is deliberately broad: legitimate
@@ -99,7 +121,7 @@ def validate_safe_url(url: Optional[str], *, field: str = "url") -> Optional[str
     if parsed.username or parsed.password:
         raise ValueError(f"{field} must not contain credentials")
     for key, _value in parse_qsl(parsed.query, keep_blank_values=True):
-        if key.strip().lower() in _SENSITIVE_QUERY_KEYS:
+        if is_sensitive_query_key(key):
             raise ValueError(f"{field} must not contain signed or credential query parameters")
     return url
 
@@ -143,7 +165,7 @@ def validate_provider_metadata(metadata) -> dict:
     for key, value in metadata.items():
         if not isinstance(key, str) or not key or len(key) > MAX_METADATA_KEY_LENGTH:
             raise ValueError("provider metadata keys must be non-empty strings")
-        normalized = key.lower().replace("_", "").replace("-", "")
+        normalized = normalize_sensitive_key(key)
         if any(marker in normalized for marker in _SENSITIVE_KEY_MARKERS):
             raise ValueError(f"provider metadata must not contain credential-like key {key!r}")
         cleaned[key] = _validate_metadata_value(value)
@@ -188,7 +210,7 @@ def validate_provider_metadata_nested(metadata: dict) -> dict:
     for key, value in metadata.items():
         if not isinstance(key, str) or not key or len(key) > MAX_METADATA_KEY_LENGTH:
             raise ValueError("provider metadata keys must be non-empty strings")
-        normalized = key.lower().replace("_", "").replace("-", "")
+        normalized = normalize_sensitive_key(key)
         if any(marker in normalized for marker in _SENSITIVE_KEY_MARKERS):
             raise ValueError(f"provider metadata must not contain credential-like key {key!r}")
         cleaned[key] = _validate_metadata_value(value)

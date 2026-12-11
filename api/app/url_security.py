@@ -9,7 +9,9 @@ URLs. It implements, with the standard library only:
 - a pinned HTTPS connector: the validated IP is connected to directly
   while the original hostname remains the TLS identity (SNI + certificate
   verification) and the HTTP Host header — the hostname is never
-  re-resolved during connection, and there is no unpinned fallback;
+  re-resolved during connection, and there is no unpinned fallback.
+  Returned connections are single-use: after one request (successful or
+  not) they cannot reconnect, re-resolve, or be reused;
 - manual redirect validation (every hop revalidated from scratch);
 - conservative URL classification (no fetching, no scraping);
 - secret redaction for errors and logs.
@@ -39,7 +41,7 @@ from dataclasses import dataclass
 from typing import Callable, Iterable, Optional, Union
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
-from .source_provenance import SENSITIVE_QUERY_KEYS
+from .source_provenance import is_sensitive_query_key, normalize_sensitive_key
 
 __all__ = [
     "DEFAULT_CONNECT_TIMEOUT_SECONDS",
@@ -133,6 +135,10 @@ class NormalizedUrl:
 class ValidatedUrl:
     normalized: NormalizedUrl
     addresses: tuple[Address, ...]  # validated public IPs (may be v4-mapped-normalized)
+    # Redirects already followed to reach this URL. Carried immutably on
+    # the value itself (F-04) so no caller-held counter can be reset to
+    # defeat the redirect limit mid-chain.
+    redirects_followed: int = 0
 
     @property
     def host(self) -> str:
@@ -243,7 +249,7 @@ def normalize_url(raw: str) -> NormalizedUrl:
 
     query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
     for key, _value in query_pairs:
-        if key.strip().lower() in SENSITIVE_QUERY_KEYS:
+        if is_sensitive_query_key(key):
             raise UrlSecurityError(
                 "signed_query_rejected",
                 "Signed or credential-bearing URLs are not accepted.",
@@ -349,30 +355,223 @@ def validate_redirect_target(
     location: str,
     *,
     resolver: Optional[Resolver] = None,
-    hop: int,
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
 ) -> ValidatedUrl:
     """Validate one redirect hop from ``current`` to ``location``.
 
-    ``hop`` is the caller-maintained count of redirects already followed
-    (0-based count of the hop being evaluated). The target — relative
+    The hop count lives on ``current`` itself (``redirects_followed``),
+    incremented immutably into each returned target — a caller cannot
+    reset the limit mid-chain without going back to a pre-redirect URL,
+    which starts a new chain by definition. The target — relative
     references resolved against the current URL — must pass the complete
     normalization + DNS validation again, including HTTPS-only (so
     downgrade is impossible) and the signed-query rule.
     """
-    if hop >= max_redirects:
+    if not isinstance(current, ValidatedUrl):
+        raise UrlSecurityError(
+            "invalid_validated_url", "Redirect source is not a validated URL."
+        )
+    followed = current.redirects_followed
+    if isinstance(followed, bool) or not isinstance(followed, int) or followed < 0:
+        raise UrlSecurityError(
+            "invalid_validated_url", "Redirect source carries an invalid hop count."
+        )
+    if followed >= max_redirects:
         raise UrlSecurityError(
             "redirect_limit_exceeded", "Too many redirects; the download was stopped."
         )
     if not isinstance(location, str) or not location:
         raise UrlSecurityError("invalid_url", "Redirect target is empty.")
     joined = urljoin(current.normalized.url, location)
-    return validate_url(joined, resolver)
+    target = validate_url(joined, resolver)
+    return ValidatedUrl(
+        normalized=target.normalized,
+        addresses=target.addresses,
+        redirects_followed=followed + 1,
+    )
 
 
 # ---------------------------------------------------------------------------
 # Pinned HTTPS connection
 # ---------------------------------------------------------------------------
+
+
+def _revalidate_normalized(normalized) -> NormalizedUrl:
+    """Re-check a NormalizedUrl at the connector boundary (F-02).
+
+    Dataclasses are freely constructible, so connector entry points must
+    not trust them: the object must be a real NormalizedUrl whose fields
+    exactly match a fresh normalization of its own URL. Anything else —
+    wrong types, noncanonical host, non-443 port — fails closed with a
+    structured error before any socket or DNS activity.
+    """
+    if not isinstance(normalized, NormalizedUrl):
+        raise UrlSecurityError(
+            "invalid_validated_url", "URL object was not produced by validation."
+        )
+    host, port, url, path_and_query = (
+        getattr(normalized, "host", None),
+        getattr(normalized, "port", None),
+        getattr(normalized, "url", None),
+        getattr(normalized, "path_and_query", None),
+    )
+    if (
+        not isinstance(host, str)
+        or not isinstance(url, str)
+        or not isinstance(path_and_query, str)
+        or isinstance(port, bool)
+        or not isinstance(port, int)
+        or port != 443
+    ):
+        raise UrlSecurityError(
+            "invalid_validated_url", "URL object was not produced by validation."
+        )
+    try:
+        canonical = normalize_url(url)
+    except UrlSecurityError:
+        raise UrlSecurityError(
+            "invalid_validated_url", "URL object was not produced by validation."
+        ) from None
+    if (
+        canonical.host != host
+        or canonical.port != port
+        or canonical.url != url
+        or canonical.path_and_query != path_and_query
+    ):
+        raise UrlSecurityError(
+            "invalid_validated_url", "URL object was not produced by validation."
+        )
+    return canonical
+
+
+def _revalidate_addresses(addresses) -> tuple[Address, ...]:
+    """Re-check a validated-address collection at the connector boundary.
+
+    Non-empty tuple/list of parseable IPs, every one (after v4-mapped
+    unwrapping) safe-public; returns the normalized, deduped tuple.
+    Malformed containers/entries and unsafe addresses fail closed —
+    never an IndexError or a socket attempt (F-02/F-08).
+    """
+    if isinstance(addresses, (str, bytes)) or not isinstance(addresses, (tuple, list)):
+        raise UrlSecurityError(
+            "invalid_validated_addresses", "Validated address collection is malformed."
+        )
+    if not addresses:
+        raise UrlSecurityError(
+            "invalid_validated_addresses", "Validated address collection is empty."
+        )
+    validated: list[Address] = []
+    for entry in addresses:
+        if isinstance(entry, bool) or not isinstance(entry, (str, ipaddress.IPv4Address, ipaddress.IPv6Address)):
+            raise UrlSecurityError(
+                "invalid_validated_addresses", "Validated address collection is malformed."
+            )
+        try:
+            address = ipaddress.ip_address(entry)
+        except ValueError:
+            raise UrlSecurityError(
+                "invalid_validated_addresses", "Validated address collection is malformed."
+            ) from None
+        effective: Address = address
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            effective = address.ipv4_mapped
+        if not _is_safe_public(effective):
+            raise UrlSecurityError(
+                "dns_unsafe_address",
+                "A validated address is not a public address and is not accepted.",
+            )
+        if effective not in validated:
+            validated.append(effective)
+    return tuple(validated)
+
+
+class _SingleUsePinnedConnection(http.client.HTTPConnection):
+    """HTTPConnection that permits exactly one request attempt, ever.
+
+    The first request/send/putrequest consumes the connection *before*
+    delegating (so a failed attempt locks it too); close() is terminal.
+    connect() — http.client's auto-open/reconnect path, which would
+    re-resolve the hostname — is overridden to always raise. This makes
+    the pinned-resolution guarantee a property of the returned object,
+    not a caller convention (F-01).
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._pinned_used = False
+        self._in_request = False
+
+    def _consume(self) -> None:
+        if self._pinned_used:
+            raise UrlConnectionError(
+                "connection_reused",
+                "Pinned connections are single-use and cannot be reused or reconnected.",
+            )
+        self._pinned_used = True
+
+    def connect(self):  # noqa: D102 - guarded below
+        raise UrlConnectionError(
+            "connection_reused",
+            "Pinned connections cannot reconnect or re-resolve their host.",
+        )
+
+    def request(self, method, url, body=None, headers={}, *, encode_chunked=False):
+        self._consume()
+        self._in_request = True
+        try:
+            return super().request(
+                method, url, body=body, headers=headers, encode_chunked=encode_chunked
+            )
+        finally:
+            self._in_request = False
+
+    def send(self, data):
+        # http.client's own request() flow calls send() internally while
+        # _in_request is set; direct external send() consumes the use.
+        if self._pinned_used and not self._in_request:
+            raise UrlConnectionError(
+                "connection_reused",
+                "Pinned connections are single-use and cannot be reused or reconnected.",
+            )
+        self._pinned_used = True
+        return super().send(data)
+
+    def putrequest(self, method, url, **kwargs):
+        if not self._in_request:
+            self._consume()
+        return super().putrequest(method, url, **kwargs)
+
+    def close(self):
+        self._pinned_used = True
+        return super().close()
+
+
+def _close_quietly(sock) -> None:
+    try:
+        sock.close()
+    except Exception:
+        pass
+
+
+def _make_verified_context(ssl_context_factory):
+    """Build an SSL context and prove it actually verifies (F-03)."""
+    factory = ssl_context_factory or ssl.create_default_context
+    try:
+        context = factory()
+    except Exception as exc:
+        raise UrlConnectionError(
+            "tls_context_invalid", "Secure connection context could not be created."
+        ) from exc
+    if (
+        getattr(context, "check_hostname", None) is not True
+        or getattr(context, "verify_mode", None) != ssl.CERT_REQUIRED
+        or not callable(getattr(context, "wrap_socket", None))
+    ):
+        raise UrlConnectionError(
+            "tls_context_invalid",
+            "Secure connection context does not enforce certificate verification.",
+        )
+    return context
 
 
 def _connect_to_ip(
@@ -386,33 +585,37 @@ def _connect_to_ip(
 ) -> http.client.HTTPConnection:
     """Connect to a previously validated IP with TLS bound to ``host``.
 
-    Internal primitive: callers must pass an address taken from
-    ``resolve_and_validate_addresses`` — this function performs no DNS
-    resolution and no validation of its own. Failure at any step raises
-    ``UrlConnectionError``; there is no retry and no unpinned fallback.
+    Internal primitive: public entry points pass addresses from
+    ``resolve_and_validate_addresses`` (re-validated at the boundary);
+    this function performs no DNS resolution. The TLS context is built
+    and proven verification-enforcing *before* any socket exists, and
+    every failure after socket creation closes that socket (F-03/F-07).
+    Failure at any step raises ``UrlConnectionError`` with a safe code;
+    there is no retry and no unpinned fallback.
     """
+    context = _make_verified_context(ssl_context_factory)
     socket_factory = socket_factory or socket.create_connection
-    ssl_context_factory = ssl_context_factory or ssl.create_default_context
-    raw_socket = None
     try:
         raw_socket = socket_factory((str(ip), port), timeout=timeout)
-    except OSError as exc:
+    except Exception as exc:
         raise UrlConnectionError(
             "connect_failed", "Could not connect to the URL host."
         ) from exc
     try:
-        context = ssl_context_factory()
         secure_socket = context.wrap_socket(raw_socket, server_hostname=host)
-    except (ssl.SSLError, OSError) as exc:
-        try:
-            raw_socket.close()
-        except OSError:
-            pass
+    except Exception as exc:
+        _close_quietly(raw_socket)
         raise UrlConnectionError(
             "tls_failed", "Secure connection to the URL host failed verification."
         ) from exc
-    connection = http.client.HTTPConnection(host, port=port, timeout=timeout)
-    connection.sock = secure_socket
+    try:
+        connection = _SingleUsePinnedConnection(host, port=port, timeout=timeout)
+        connection.sock = secure_socket
+    except Exception as exc:
+        _close_quietly(secure_socket)
+        raise UrlConnectionError(
+            "connect_failed", "Could not connect to the URL host."
+        ) from exc
     return connection
 
 
@@ -425,15 +628,23 @@ def connect_pinned(
 ) -> http.client.HTTPConnection:
     """Open an HTTPS connection pinned to the first validated address.
 
-    The returned ``HTTPConnection`` is addressed to the original
-    hostname (correct Host header) but rides a socket connected to the
-    validated IP with TLS verified against that hostname. The caller
-    owns the connection and must close it.
+    The returned connection is addressed to the original hostname
+    (correct Host header) but rides a socket connected to the validated
+    IP with TLS verified against that hostname. It is single-use: one
+    request attempt, then it can never reconnect or re-resolve. Inputs
+    are re-validated at this boundary regardless of how the
+    ``ValidatedUrl`` was constructed (F-02).
     """
+    if not isinstance(validated, ValidatedUrl):
+        raise UrlSecurityError(
+            "invalid_validated_url", "URL object was not produced by validation."
+        )
+    normalized = _revalidate_normalized(validated.normalized)
+    addresses = _revalidate_addresses(validated.addresses)
     return _connect_to_ip(
-        validated.host,
-        validated.addresses[0],
-        validated.normalized.port,
+        normalized.host,
+        addresses[0],
+        normalized.port,
         timeout=timeout,
         socket_factory=socket_factory,
         ssl_context_factory=ssl_context_factory,
@@ -450,15 +661,17 @@ def open_validated(
 ) -> http.client.HTTPConnection:
     """Resolve+validate ``normalized`` once, then connect pinned.
 
-    This is the entry point future ingestion code should use: DNS is
-    consulted exactly once per call, and the connection can only ever
-    reach the addresses that resolution returned.
+    This is the entry point future ingestion code should use: the
+    ``NormalizedUrl`` is re-validated first, DNS is consulted exactly
+    once per call, and the connection can only ever reach the addresses
+    that resolution returned. The connection is single-use (F-01).
     """
-    addresses = resolve_and_validate_addresses(normalized.host, resolver)
+    canonical = _revalidate_normalized(normalized)
+    addresses = resolve_and_validate_addresses(canonical.host, resolver)
     return _connect_to_ip(
-        normalized.host,
+        canonical.host,
         addresses[0],
-        normalized.port,
+        canonical.port,
         timeout=timeout,
         socket_factory=socket_factory,
         ssl_context_factory=ssl_context_factory,
@@ -523,34 +736,42 @@ def classify_url(raw: str) -> ClassificationResult:
 
 _URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>]+")
 _KEY_VALUE = re.compile(
-    r"(?i)(authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|cookie|signature|sig)"
+    r"(?i)(authorization|api[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|token|secret|password|passwd|cookie|signature|sig)"
     r"(\"?\s*[:=]\s*\"?)([^\s&,;\"']+)"
 )
 _BEARER = re.compile(r"(?i)\bBearer\s+\S+")
 _REDACTED = "REDACTED"
 
 
-def redact_url(url: str) -> str:
+def redact_url(url) -> str:
     """Return a log-safe rendering of ``url`` (secrets replaced).
 
-    Sensitive query values and any password are replaced with
-    ``REDACTED``; unparseable input collapses to a fixed placeholder.
-    Never raises.
+    Sensitive query values (canonical key rule, F-05) and any password
+    are replaced with ``REDACTED``. This function **never raises** on
+    untrusted input (F-06): malformed URLs — bad ports, broken IPv6
+    brackets, non-string input — collapse to a fixed placeholder that
+    contains no part of the input, so a secret can never leak through
+    the failure path.
     """
+    if not isinstance(url, str):
+        return "[invalid-url-redacted]"
     try:
         parsed = urlparse(url)
-    except ValueError:
+        host = parsed.hostname or ""
+        userinfo = "REDACTED@" if (parsed.username or parsed.password) else ""
+        try:
+            port = f":{parsed.port}" if parsed.port else ""
+        except ValueError:
+            port = ":<invalid-port>"
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        redacted_pairs = [
+            (key, _REDACTED if is_sensitive_query_key(key) else value)
+            for key, value in pairs
+        ]
+        query = f"?{urlencode(redacted_pairs)}" if redacted_pairs else ""
+        return f"{parsed.scheme}://{userinfo}{host}{port}{parsed.path}{query}"
+    except Exception:
         return "[invalid-url-redacted]"
-    host = parsed.hostname or ""
-    userinfo = "REDACTED@" if (parsed.username or parsed.password) else ""
-    port = f":{parsed.port}" if parsed.port else ""
-    pairs = parse_qsl(parsed.query, keep_blank_values=True)
-    redacted_pairs = [
-        (key, _REDACTED if key.strip().lower() in SENSITIVE_QUERY_KEYS else value)
-        for key, value in pairs
-    ]
-    query = f"?{urlencode(redacted_pairs)}" if redacted_pairs else ""
-    return f"{parsed.scheme}://{userinfo}{host}{port}{parsed.path}{query}"
 
 
 def redact_text(text: str, max_length: int = 500) -> str:
@@ -580,15 +801,21 @@ def redact_mapping(value):
 
 
 def _is_sensitive_key(key) -> bool:
+    """Sensitive-key test using the canonical T2 normalization (F-05).
+
+    Percent-decoding, case, and every whitespace/underscore/hyphen
+    separator variant compare equal, so ``Access Token``, ``api key``
+    and tab-separated spellings cannot evade redaction.
+    """
     if not isinstance(key, str):
         return False
-    normalized = key.strip().lower()
-    if normalized in SENSITIVE_QUERY_KEYS:
+    if is_sensitive_query_key(key):
         return True
+    normalized = normalize_sensitive_key(key)
     return any(
-        marker in normalized.replace("_", "").replace("-", "")
+        marker in normalized
         for marker in ("authorization", "apikey", "accesstoken", "refreshtoken", "password", "secret", "cookie", "signature", "credential")
-    ) or normalized == "token"
+    )
 
 
 def safe_error_summary(exc: BaseException, max_length: int = 500) -> str:

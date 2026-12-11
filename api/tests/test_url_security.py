@@ -21,8 +21,10 @@ import pytest
 
 from api.app import url_security
 from api.app.url_security import (
+    NormalizedUrl,
     UrlConnectionError,
     UrlSecurityError,
+    ValidatedUrl,
     classify_url,
     connect_pinned,
     normalize_url,
@@ -254,6 +256,11 @@ class FakeSocket:
 
 
 class FakeSSLContext:
+    """Verification-enforcing fake (T4-A.1/F-03 requires these attrs)."""
+
+    check_hostname = True
+    verify_mode = ssl.CERT_REQUIRED
+
     def __init__(self, fail=False):
         self.fail = fail
         self.server_hostname = None
@@ -438,19 +445,20 @@ def _redirect_resolver():
 def test_relative_redirect_same_host():
     resolver = _redirect_resolver()
     current = validate_url("https://a.example/start.mp4", resolver)
-    target = validate_redirect_target(current, "/next.mp4", resolver=resolver, hop=0)
+    target = validate_redirect_target(current, "/next.mp4", resolver=resolver)
     assert target.host == "a.example"
     assert target.normalized.path_and_query == "/next.mp4"
+    assert target.redirects_followed == 1
 
 
 def test_absolute_and_protocol_relative_redirects():
     resolver = _redirect_resolver()
     current = validate_url("https://a.example/start.mp4", resolver)
     assert validate_redirect_target(
-        current, "https://b.example/v.mp4", resolver=resolver, hop=0
+        current, "https://b.example/v.mp4", resolver=resolver
     ).host == "b.example"
     assert validate_redirect_target(
-        current, "//b.example/v.mp4", resolver=resolver, hop=0
+        current, "//b.example/v.mp4", resolver=resolver
     ).host == "b.example"
 
 
@@ -470,17 +478,30 @@ def test_absolute_and_protocol_relative_redirects():
 def test_unsafe_redirects_rejected(location, code):
     resolver = _redirect_resolver()
     current = validate_url("https://a.example/start.mp4", resolver)
-    assert _code(validate_redirect_target, current, location, resolver=resolver, hop=0) == code
+    assert _code(validate_redirect_target, current, location, resolver=resolver) == code
 
 
 def test_redirect_limit_contract():
     resolver = _redirect_resolver()
     current = validate_url("https://a.example/start.mp4", resolver)
-    assert _code(
-        validate_redirect_target, current, "/x.mp4", resolver=resolver, hop=5
-    ) == "redirect_limit_exceeded"
-    # hop 4 of 5 is still acceptable.
-    assert validate_redirect_target(current, "/x.mp4", resolver=resolver, hop=4).host == "a.example"
+    # Five redirects may be followed (counts 1..5); the sixth is refused.
+    for expected in range(1, 6):
+        current = validate_redirect_target(current, "/x.mp4", resolver=resolver)
+        assert current.redirects_followed == expected
+    assert _code(validate_redirect_target, current, "/x.mp4", resolver=resolver) == (
+        "redirect_limit_exceeded"
+    )
+
+
+def test_redirect_chain_cannot_be_reset_by_reusing_earlier_result():
+    resolver = _redirect_resolver()
+    start = validate_url("https://a.example/start.mp4", resolver)
+    hop1 = validate_redirect_target(start, "/one.mp4", resolver=resolver)
+    hop2 = validate_redirect_target(hop1, "/two.mp4", resolver=resolver)
+    assert hop2.redirects_followed == 2
+    # Re-deriving from the start only ever yields count 1 — never a
+    # continuation beyond the parent's own count, and never negative.
+    assert validate_redirect_target(start, "/alt.mp4", resolver=resolver).redirects_followed == 1
 
 
 # ---------------------------------------------------------------------------
@@ -586,3 +607,428 @@ def test_error_messages_never_echo_query():
         normalize_url(code_input)
     assert "topsecretvalue" not in str(excinfo.value)
     assert "topsecretvalue" not in excinfo.value.message
+
+
+# ---------------------------------------------------------------------------
+# T4-A.1 hardening regressions (audit findings F-01..F-08)
+# ---------------------------------------------------------------------------
+
+
+def _open_fake(resolver_map=None, **boundary_kwargs):
+    """open_validated against fake boundaries; returns (conn, state, resolver)."""
+    resolver = CountingResolver(resolver_map or {"media.example": ["93.184.216.34"]})
+    state, socket_factory, ctx_factory = _fake_boundaries(**boundary_kwargs)
+    normalized = normalize_url("https://media.example/clip.mp4")
+    connection = open_validated(
+        normalized,
+        resolver=resolver,
+        socket_factory=socket_factory,
+        ssl_context_factory=ctx_factory,
+    )
+    return connection, state, resolver
+
+
+# F-01: single-use pinned connections
+
+
+def test_f01_second_request_after_close_rejected():
+    connection, _state, resolver = _open_fake()
+    connection.request("GET", "/clip.mp4")
+    assert connection.getresponse().status == 200
+    connection.close()
+    with pytest.raises(UrlConnectionError) as excinfo:
+        connection.request("GET", "/clip.mp4")
+    assert excinfo.value.code == "connection_reused"
+    assert resolver.calls == [("media.example", 443)]  # never re-resolved
+
+
+def test_f01_repeated_request_without_close_rejected():
+    connection, _state, resolver = _open_fake()
+    connection.request("GET", "/clip.mp4")
+    with pytest.raises(UrlConnectionError) as excinfo:
+        connection.request("GET", "/clip.mp4")
+    assert excinfo.value.code == "connection_reused"
+    assert len(resolver.calls) == 1
+
+
+def test_f01_failed_first_request_cannot_be_retried():
+    class ExplodingSocket(FakeSocket):
+        def sendall(self, data):
+            raise OSError("connection reset by peer")
+
+    resolver = CountingResolver({"media.example": ["93.184.216.34"]})
+    state, _sf, ctx_factory = _fake_boundaries()
+    state["sock"] = ExplodingSocket()
+
+    def socket_factory(address, timeout=None):
+        return state["sock"]
+
+    normalized = normalize_url("https://media.example/clip.mp4")
+    connection = open_validated(
+        normalized, resolver=resolver, socket_factory=socket_factory, ssl_context_factory=ctx_factory
+    )
+    with pytest.raises(OSError):
+        connection.request("GET", "/clip.mp4")
+    with pytest.raises(UrlConnectionError) as excinfo:
+        connection.request("GET", "/clip.mp4")
+    assert excinfo.value.code == "connection_reused"
+    assert len(resolver.calls) == 1
+
+
+def test_f01_no_hostname_resolution_on_reuse_attempt(monkeypatch):
+    connection, _state, resolver = _open_fake()
+    connection.request("GET", "/clip.mp4")
+    connection.close()
+    gai_calls = []
+    real_gai = socket.getaddrinfo
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: gai_calls.append(a) or (_ for _ in ()).throw(OSError("must not resolve")))
+    with pytest.raises(UrlConnectionError):
+        connection.request("GET", "/clip.mp4")
+    assert gai_calls == []  # http.client auto-open never reached DNS
+    monkeypatch.setattr(socket, "getaddrinfo", real_gai)
+
+
+def test_f01_real_tls_connection_is_single_use():
+    port, thread, _results = _start_server(MEDIA_CERT, MEDIA_KEY)
+    context_factory = lambda: ssl.create_default_context(cafile=str(MEDIA_CERT))  # noqa: E731
+    connection = url_security._connect_to_ip(
+        "media.test",
+        ipaddress.ip_address("127.0.0.1"),
+        port,
+        timeout=5,
+        ssl_context_factory=context_factory,
+    )
+    connection.request("GET", "/clip.mp4")
+    assert connection.getresponse().status == 200
+    connection.close()
+    with pytest.raises(UrlConnectionError) as excinfo:
+        connection.request("GET", "/clip.mp4")
+    assert excinfo.value.code == "connection_reused"
+    thread.join(timeout=10)
+
+
+# F-02/F-08: connector-boundary revalidation of manually built objects
+
+
+def _manual_normalized(host="media.example", port=443, url=None, path_and_query="/clip.mp4"):
+    return NormalizedUrl(
+        url=url or f"https://{host}/clip.mp4",
+        host=host,
+        port=port,
+        path_and_query=path_and_query,
+    )
+
+
+def _manual_validated(addresses, **normalized_kwargs):
+    return ValidatedUrl(
+        normalized=_manual_normalized(**normalized_kwargs),
+        addresses=addresses,
+    )
+
+
+def _recording_socket_factory(record):
+    def factory(address, timeout=None):
+        record.append(address)
+        return FakeSocket()
+
+    return factory
+
+
+@pytest.mark.parametrize(
+    "validated,code",
+    [
+        (ValidatedUrl(normalized=_manual_normalized(), addresses=()), "invalid_validated_addresses"),
+        (ValidatedUrl(normalized=_manual_normalized(), addresses=(ipaddress.ip_address("10.0.0.5"),)), "dns_unsafe_address"),
+        (ValidatedUrl(normalized=_manual_normalized(), addresses=(ipaddress.ip_address("127.0.0.1"),)), "dns_unsafe_address"),
+        (ValidatedUrl(normalized=_manual_normalized(), addresses=(ipaddress.ip_address("::ffff:10.0.0.9"),)), "dns_unsafe_address"),
+        (ValidatedUrl(normalized=_manual_normalized(), addresses=(ipaddress.ip_address("169.254.169.254"),)), "dns_unsafe_address"),
+        (ValidatedUrl(normalized=_manual_normalized(), addresses=("999.1.1.1",)), "invalid_validated_addresses"),
+        (ValidatedUrl(normalized=_manual_normalized(), addresses=(12345,)), "invalid_validated_addresses"),
+        (ValidatedUrl(normalized=_manual_normalized(), addresses=(None,)), "invalid_validated_addresses"),
+        (ValidatedUrl(normalized=_manual_normalized(), addresses=(True,)), "invalid_validated_addresses"),
+        (ValidatedUrl(normalized=_manual_normalized(), addresses="8.8.8.8"), "invalid_validated_addresses"),
+        (ValidatedUrl(normalized=_manual_normalized(host="MEDIA.EXAMPLE", url="https://MEDIA.EXAMPLE/clip.mp4"), addresses=(ipaddress.ip_address("8.8.8.8"),)), "invalid_validated_url"),
+        (ValidatedUrl(normalized=_manual_normalized(port=8443, url="https://media.example:8443/clip.mp4"), addresses=(ipaddress.ip_address("8.8.8.8"),)), "invalid_validated_url"),
+    ],
+)
+def test_f02_manual_objects_rejected_before_any_socket(validated, code):
+    record: list = []
+    state, _sf, ctx_factory = _fake_boundaries()
+    with pytest.raises(UrlSecurityError) as excinfo:
+        connect_pinned(
+            validated,
+            socket_factory=_recording_socket_factory(record),
+            ssl_context_factory=ctx_factory,
+        )
+    assert excinfo.value.code == code
+    assert record == []  # no socket was opened
+
+
+def test_f02_open_validated_revalidates_before_dns_or_socket():
+    record: list = []
+    resolver = CountingResolver({"media.example": ["93.184.216.34"]})
+    manual = _manual_normalized(port=8443, url="https://media.example:8443/clip.mp4")
+    with pytest.raises(UrlSecurityError) as excinfo:
+        open_validated(
+            manual,
+            resolver=resolver,
+            socket_factory=_recording_socket_factory(record),
+            ssl_context_factory=FakeSSLContext,
+        )
+    assert excinfo.value.code == "invalid_validated_url"
+    assert record == []
+    assert resolver.calls == []  # validation precedes even DNS
+
+
+def test_f02_duplicate_manual_addresses_deduped_and_accepted():
+    record: list = []
+    validated = _manual_validated(
+        (ipaddress.ip_address("8.8.8.8"), ipaddress.ip_address("8.8.8.8"))
+    )
+    state, _sf, ctx_factory = _fake_boundaries()
+    connection = connect_pinned(
+        validated,
+        socket_factory=_recording_socket_factory(record),
+        ssl_context_factory=ctx_factory,
+    )
+    assert record == [("8.8.8.8", 443)]
+    connection.close()
+
+
+def test_f02_wrong_object_types_rejected_structured():
+    record: list = []
+    for bad in ("https://media.example/clip.mp4", None, 42, object()):
+        with pytest.raises(UrlSecurityError):
+            open_validated(
+                bad,
+                resolver=CountingResolver({}),
+                socket_factory=_recording_socket_factory(record),
+                ssl_context_factory=FakeSSLContext,
+            )
+        with pytest.raises(UrlSecurityError):
+            connect_pinned(
+                bad,
+                socket_factory=_recording_socket_factory(record),
+                ssl_context_factory=FakeSSLContext,
+            )
+    assert record == []
+
+
+def test_f08_empty_addresses_structured_error_not_indexerror():
+    validated = _manual_validated(())
+    with pytest.raises(UrlSecurityError) as excinfo:
+        connect_pinned(
+            validated,
+            socket_factory=_recording_socket_factory([]),
+            ssl_context_factory=FakeSSLContext,
+        )
+    assert excinfo.value.code == "invalid_validated_addresses"
+
+
+# F-03: TLS verification cannot be weakened through the factory seam
+
+
+def _unverified_context():
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def _no_hostname_context():
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    return ctx
+
+
+@pytest.mark.parametrize("factory", [_unverified_context, _no_hostname_context, lambda: object()])
+def test_f03_verification_weakening_contexts_rejected(factory):
+    record: list = []
+    normalized = normalize_url("https://media.example/clip.mp4")
+    with pytest.raises(UrlConnectionError) as excinfo:
+        open_validated(
+            normalized,
+            resolver=CountingResolver({"media.example": ["93.184.216.34"]}),
+            socket_factory=_recording_socket_factory(record),
+            ssl_context_factory=factory,
+        )
+    assert excinfo.value.code == "tls_context_invalid"
+    assert record == []  # rejected before any socket exists
+
+
+def test_f03_correct_context_still_succeeds():
+    connection, state, _resolver = _open_fake()
+    connection.request("GET", "/clip.mp4")
+    assert connection.getresponse().status == 200
+    connection.close()
+
+
+# F-07: socket cleanup on every failure path
+
+
+def test_f07_ssl_factory_exception_is_safe_and_socketless():
+    record: list = []
+
+    def boom():
+        raise RuntimeError("factory exploded with token=sekret")
+
+    normalized = normalize_url("https://media.example/clip.mp4")
+    with pytest.raises(UrlConnectionError) as excinfo:
+        open_validated(
+            normalized,
+            resolver=CountingResolver({"media.example": ["93.184.216.34"]}),
+            socket_factory=_recording_socket_factory(record),
+            ssl_context_factory=boom,
+        )
+    assert excinfo.value.code == "tls_context_invalid"
+    assert record == []
+    assert "sekret" not in str(excinfo.value)
+
+
+def test_f07_socket_factory_unexpected_exception_translated():
+    resolver = CountingResolver({"media.example": ["93.184.216.34"]})
+
+    def boom(address, timeout=None):
+        raise RuntimeError("weird failure token=sekret")
+
+    normalized = normalize_url("https://media.example/clip.mp4")
+    with pytest.raises(UrlConnectionError) as excinfo:
+        open_validated(
+            normalized,
+            resolver=resolver,
+            socket_factory=boom,
+            ssl_context_factory=FakeSSLContext,
+        )
+    assert excinfo.value.code == "connect_failed"
+    assert "sekret" not in str(excinfo.value)
+    assert len(resolver.calls) == 1  # no retry / re-resolution
+
+
+def test_f07_wrap_unexpected_exception_closes_socket():
+    class RuntimeWrapContext(FakeSSLContext):
+        def wrap_socket(self, sock, server_hostname=None):
+            raise RuntimeError("handshake exploded token=sekret")
+
+    state, socket_factory, _ctx = _fake_boundaries()
+    normalized = normalize_url("https://media.example/clip.mp4")
+    with pytest.raises(UrlConnectionError) as excinfo:
+        open_validated(
+            normalized,
+            resolver=CountingResolver({"media.example": ["93.184.216.34"]}),
+            socket_factory=socket_factory,
+            ssl_context_factory=RuntimeWrapContext,
+        )
+    assert excinfo.value.code == "tls_failed"
+    assert state["sock"].closed is True
+    assert "sekret" not in str(excinfo.value)
+
+
+def test_f07_connection_construction_failure_closes_socket(monkeypatch):
+    state, socket_factory, ctx_factory = _fake_boundaries()
+
+    class BoomConnection:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("ctor exploded token=sekret")
+
+    monkeypatch.setattr(url_security, "_SingleUsePinnedConnection", BoomConnection)
+    normalized = normalize_url("https://media.example/clip.mp4")
+    with pytest.raises(UrlConnectionError) as excinfo:
+        open_validated(
+            normalized,
+            resolver=CountingResolver({"media.example": ["93.184.216.34"]}),
+            socket_factory=socket_factory,
+            ssl_context_factory=ctx_factory,
+        )
+    assert excinfo.value.code == "connect_failed"
+    assert state["sock"].closed is True
+    assert "sekret" not in str(excinfo.value)
+
+
+# F-05: canonical sensitive-key normalization
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["token", "TOKEN", "access_token", "Access Token", "api key", "API-KEY", "access\ttoken", "Access-Token"],
+)
+def test_f05_redact_mapping_catches_all_key_variants(key):
+    secret = "sekret-UNIQUE-value"
+    cleaned = redact_mapping({key: secret})
+    assert secret not in str(cleaned)
+
+
+def test_f05_benign_keys_not_redacted():
+    cleaned = redact_mapping({"token_count": 5, "tokenizer_version": "1.0", "monkey": "banana"})
+    assert cleaned == {"token_count": 5, "tokenizer_version": "1.0", "monkey": "banana"}
+
+
+def test_f05_normalize_rejects_space_and_encoded_key_variants():
+    for raw in (
+        "https://cdn.example.com/a.mp4?Access%20Token=abc",
+        "https://cdn.example.com/a.mp4?api%20key=abc",
+    ):
+        assert _code(normalize_url, raw) == "signed_query_rejected"
+
+
+def test_f05_provenance_uses_same_canonical_rule():
+    from api.app.source_provenance import validate_safe_url
+
+    with pytest.raises(ValueError):
+        validate_safe_url("https://cdn.example.com/a.mp4?Access%20Token=abc")
+    assert validate_safe_url("https://cdn.example.com/a.mp4?token_count=5") is not None
+
+
+def test_f05_redact_text_space_separated_key():
+    out = redact_text("Access Token = abc12345 other=ok")
+    assert "abc12345" not in out
+    assert "other=ok" in out
+
+
+# F-06: redact_url never raises
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "https://h.example:99999/x?token=abcsecret",
+        "https://[::1/x?token=abcsecret",
+        "https://h.example:99999999999999999999/x?token=abcsecret",
+        "https://h.example/%zz?token=abcsecret",
+        "",
+        "not a url at all ?token=abcsecret",
+    ],
+)
+def test_f06_redact_url_never_raises_and_never_leaks(raw):
+    out = redact_url(raw)  # must not raise
+    assert "abcsecret" not in out
+    assert len(out) <= 200
+
+
+@pytest.mark.parametrize("raw", [None, 12345, b"https://h.example/?token=abcsecret", object()])
+def test_f06_redact_url_non_string_inputs(raw):
+    assert redact_url(raw) == "[invalid-url-redacted]"
+
+
+def test_f06_redact_url_audit_reproduction_exact():
+    # The exact audit probe: out-of-range port previously raised ValueError.
+    out = redact_url("https://h.example:99999/x?token=abc")
+    assert "abc" not in out.replace("REDACTED", "")
+
+
+# F-04: redirect chain state is primitive-carried (covered above too)
+
+
+def test_f04_redirect_loop_eventually_hits_limit():
+    resolver = _redirect_resolver()
+    current = validate_url("https://a.example/start.mp4", resolver)
+    for _ in range(5):
+        current = validate_redirect_target(current, "/loop.mp4", resolver=resolver)
+    with pytest.raises(UrlSecurityError) as excinfo:
+        validate_redirect_target(current, "/loop.mp4", resolver=resolver)
+    assert excinfo.value.code == "redirect_limit_exceeded"
+
+
+def test_f04_empty_location_rejected():
+    resolver = _redirect_resolver()
+    current = validate_url("https://a.example/start.mp4", resolver)
+    assert _code(validate_redirect_target, current, "", resolver=resolver) == "invalid_url"
